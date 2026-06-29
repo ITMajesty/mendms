@@ -1,0 +1,22 @@
+{
+    "timestamp": "2026-05-21 17:44:23",
+    "so_id": "52",
+    "so_number": "SO-20260521-0012",
+    "so_details": {
+        "qty": 1,
+        "fulfilled_qty": 1,
+        "hold_qty": 0,
+        "status": "COMPLETED"
+    },
+    "raw_dos_for_this_so": [
+        {
+            "id": 75,
+            "do_number": "DO-20260521-0012",
+            "sales_order_id": 52,
+            "status": "DELIVERED",
+            "qty_ready": 1,
+            "qty_hold": 0
+        }
+    ],
+    "all_dos_for_same_so_number": []
+}

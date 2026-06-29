@@ -1,0 +1,93 @@
+{
+  "project": "Majesty GWM API",
+  "version": "1.0",
+  "description": "API Documentation for Battery Management System",
+  "groups": [
+    {
+      "name": "Authentication",
+      "endpoints": [
+        { "name": "Login", "method": "POST", "path": "/api/auth/login", "auth": false, "desc": "Authenticate and get Sanctum token", "body": { "email": "admin@majesty.com", "password": "password" }, "responses": [ { "code": 200, "data": { "user": { "id": 1, "name": "Admin", "role": "admin" }, "token": "1|..." } } ] },
+        { "name": "Logout", "method": "POST", "path": "/api/auth/logout", "auth": true, "desc": "Revoke token", "responses": [ { "code": 200, "data": { "message": "Logged out" } } ] },
+        { "name": "Me", "method": "GET", "path": "/api/auth/me", "auth": true, "desc": "Get current user profile", "responses": [ { "code": 200, "data": { "id": 1, "role": "admin" } } ] }
+      ]
+    },
+    {
+      "name": "Dashboard & Stats",
+      "endpoints": [
+        { "name": "Stats", "method": "GET", "path": "/api/dashboard/stats", "auth": true, "desc": "Role-specific dashboard statistics", "responses": [ { "code": 200, "data": { "total_products": 10 } } ] },
+        { "name": "Claims Chart", "method": "GET", "path": "/api/dashboard/claims-chart", "auth": true, "desc": "Chart data for claims over time", "responses": [ { "code": 200, "data": [ { "month": "Jan", "total": 5 } ] } ] },
+        { "name": "Sales Analytics", "method": "GET", "path": "/api/dashboard/analytics/sales", "auth": true, "desc": "Monthly targets vs actuals", "responses": [ { "code": 200, "data": { "analytics": [] } } ] }
+      ]
+    },
+    {
+      "name": "Users",
+      "endpoints": [
+        { "name": "List Users", "method": "GET", "path": "/api/users", "auth": true, "desc": "Get all users (Admin Accounting)", "responses": [ { "code": 200, "data": { "data": [] } } ] },
+        { "name": "Create User", "method": "POST", "path": "/api/users", "auth": true, "desc": "Create a new user", "body": { "name": "John", "email": "john@mail.com", "password": "pass", "role": "warehouse", "area_id": null }, "responses": [ { "code": 201, "data": { "id": 2 } } ] },
+        { "name": "Update User", "method": "PUT", "path": "/api/users/{user}", "auth": true, "desc": "Update user or toggle active status", "body": { "is_active": false }, "responses": [ { "code": 200, "data": { "status": "updated" } } ] },
+        { "name": "Delete User", "method": "DELETE", "path": "/api/users/{user}", "auth": true, "desc": "Remove a user completely", "responses": [ { "code": 200, "data": { "message": "Deleted" } } ] }
+      ]
+    },
+    {
+      "name": "Products",
+      "endpoints": [
+        { "name": "List Products", "method": "GET", "path": "/api/products", "auth": true, "desc": "Get all master batteries", "responses": [ { "code": 200, "data": { "data": [] } } ] },
+        { "name": "Create Product", "method": "POST", "path": "/api/products", "auth": true, "desc": "Add a new battery type", "body": { "name": "NS40", "sn_code": "NS40", "warranty_months": 12, "min_stock": 20, "target_monthly": 100 }, "responses": [ { "code": 201, "data": { "id": 1 } } ] },
+        { "name": "Get Product Detail", "method": "GET", "path": "/api/products/{product}", "auth": true, "desc": "View a single product", "responses": [ { "code": 200, "data": { "id": 1, "name": "NS40" } } ] },
+        { "name": "Update Product", "method": "PUT", "path": "/api/products/{product}", "auth": true, "desc": "Modify a product", "body": { "min_stock": 50 }, "responses": [ { "code": 200, "data": { "id": 1 } } ] }
+      ]
+    },
+    {
+      "name": "Inventory & SN",
+      "endpoints": [
+        { "name": "Inventory Summary", "method": "GET", "path": "/api/inventory/summary", "auth": true, "desc": "Calculated overview of stocks per product", "responses": [ { "code": 200, "data": { "data": [] } } ] },
+        { "name": "List Serial Numbers", "method": "GET", "path": "/api/serial-numbers", "auth": true, "desc": "List individual items", "responses": [ { "code": 200, "data": { "data": [] } } ] },
+        { "name": "Bulk Input", "method": "POST", "path": "/api/serial-numbers/bulk-input", "auth": true, "desc": "Insert SNs into stock", "body": { "product_id": 1, "serial_numbers": ["MJS40ZL123456789"] }, "responses": [ { "code": 200, "data": { "message": "Success" } } ] },
+        { "name": "SN By Product", "method": "GET", "path": "/api/serial-numbers/by-product/{productId}", "auth": true, "desc": "Get all SNs for a specific product ID", "responses": [ { "code": 200, "data": { "data": [] } } ] },
+        { "name": "SN Detail", "method": "GET", "path": "/api/serial-numbers/{serialNumber}", "auth": true, "desc": "Get tracking history of a single SN", "responses": [ { "code": 200, "data": { "sn_code": "...", "status": "AVAILABLE" } } ] }
+      ]
+    },
+    {
+      "name": "Claims Lifecycle",
+      "endpoints": [
+        { "name": "List Claims", "method": "GET", "path": "/api/claims", "auth": true, "desc": "View warranty claims", "responses": [ { "code": 200, "data": { "data": [] } } ] },
+        { "name": "Submit Claim", "method": "POST", "path": "/api/claims", "auth": true, "desc": "Customer / Distribution requests a claim", "body": { "invoice_number": "INV-123", "sn_code": "MJS40ZL...", "complaint": "Bocor" }, "responses": [ { "code": 201, "data": { "id": 1, "status": "pending_admin" } } ] },
+        { "name": "Claim Detail", "method": "GET", "path": "/api/claims/{claim}", "auth": true, "desc": "Get claim details for review", "responses": [ { "code": 200, "data": { "id": 1, "status": "pending_admin" } } ] },
+        { "name": "Admin Review", "method": "PUT", "path": "/api/claims/{claim}/review", "auth": true, "desc": "Admin validates warranty", "body": { "action": "approve" }, "responses": [ { "code": 200, "data": { "status": "approved" } } ] },
+        { "name": "Manager Review", "method": "PUT", "path": "/api/claims/{claim}/manager-review", "auth": true, "desc": "Manager handles rejected claims", "body": { "action": "approve_goodwill" }, "responses": [ { "code": 200, "data": { "status": "pending_director" } } ] },
+        { "name": "Director Approval", "method": "PUT", "path": "/api/claims/{claim}/director-approve", "auth": true, "desc": "Director reviews goodwill", "body": { "action": "approve" }, "responses": [ { "code": 200, "data": { "status": "approved" } } ] }
+      ]
+    },
+    {
+      "name": "Sales Orders",
+      "endpoints": [
+        { "name": "List Sales Orders", "method": "GET", "path": "/api/sales-orders", "auth": true, "desc": "Orders requested by distribution", "responses": [ { "code": 200, "data": { "data": [] } } ] },
+        { "name": "Create SO", "method": "POST", "path": "/api/sales-orders", "auth": true, "desc": "Create a new Sales Order", "body": { "area_id": 1, "items": [ { "product_id": 1, "qty": 10 } ] }, "responses": [ { "code": 201, "data": { "so_number": "SO..." } } ] },
+        { "name": "SO Detail", "method": "GET", "path": "/api/sales-orders/{salesOrder}", "auth": true, "desc": "Get SO items and status", "responses": [ { "code": 200, "data": { "id": 1 } } ] },
+        { "name": "Approve SO", "method": "PUT", "path": "/api/sales-orders/{salesOrder}/approve", "auth": true, "desc": "Admin approves SO", "responses": [ { "code": 200, "data": { "status": "approved" } } ] },
+        { "name": "Pick SO", "method": "PUT", "path": "/api/sales-orders/{salesOrder}/pick", "auth": true, "desc": "Warehouse prepares items", "responses": [ { "code": 200, "data": { "status": "picking" } } ] },
+        { "name": "Complete SO", "method": "PUT", "path": "/api/sales-orders/{salesOrder}/complete", "auth": true, "desc": "Order shipped and done", "responses": [ { "code": 200, "data": { "status": "completed" } } ] }
+      ]
+    },
+    {
+      "name": "Purchase Orders",
+      "endpoints": [
+        { "name": "List Purchase Orders", "method": "GET", "path": "/api/purchase-orders", "auth": true, "desc": "POs to supplier", "responses": [ { "code": 200, "data": { "data": [] } } ] },
+        { "name": "Generate PO", "method": "POST", "path": "/api/purchase-orders/generate", "auth": true, "desc": "Generate manual PO", "body": { "product_id": 1, "qty": 100 }, "responses": [ { "code": 201, "data": { "po_number": "PO..." } } ] },
+        { "name": "Auto-Generate PO", "method": "POST", "path": "/api/purchase-orders/auto-generate", "auth": true, "desc": "Generate PO automatically for low stocks", "responses": [ { "code": 200, "data": { "message": "Generated 2 POs" } } ] },
+        { "name": "PO Detail", "method": "GET", "path": "/api/purchase-orders/{purchaseOrder}", "auth": true, "desc": "Get PO details", "responses": [ { "code": 200, "data": { "id": 1 } } ] },
+        { "name": "Download PO PDF", "method": "GET", "path": "/api/purchase-orders/{purchaseOrder}/pdf", "auth": true, "desc": "Generate streaming PDF for supplier", "responses": [ { "code": 200, "data": "%PDF-1.4..." } ] }
+      ]
+    },
+    {
+      "name": "Notifications & Exports",
+      "endpoints": [
+        { "name": "List Notifications", "method": "GET", "path": "/api/notifications", "auth": true, "desc": "Get unread and recent user notifications", "responses": [ { "code": 200, "data": { "unread_count": 1, "notifications": [] } } ] },
+        { "name": "Mark Read", "method": "PUT", "path": "/api/notifications/{id}/read", "auth": true, "desc": "Mark single notif as read", "responses": [ { "code": 200, "data": { "status": "read" } } ] },
+        { "name": "Mark All Read", "method": "PUT", "path": "/api/notifications/read-all", "auth": true, "desc": "Mark all as read", "responses": [ { "code": 200, "data": { "message": "All read" } } ] },
+        { "name": "Export CSV", "method": "GET", "path": "/api/export/{resource}/csv", "auth": true, "desc": "Dynamic CSV export (resource: products, claims, etc)", "responses": [ { "code": 200, "data": "id,name\n1,NS40" } ] },
+        { "name": "Export PDF", "method": "GET", "path": "/api/export/{resource}/pdf", "auth": true, "desc": "Dynamic PDF export", "responses": [ { "code": 200, "data": "%PDF-1.4..." } ] }
+      ]
+    }
+  ]
+}
