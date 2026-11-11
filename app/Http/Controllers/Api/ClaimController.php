@@ -485,10 +485,30 @@ class ClaimController extends Controller
         $oldItem = $claim->inventoryItem;
         $product = $claim->product;
 
-        // Find an available item to use as replacement
-        $availableItem = InventoryItem::where('product_id', $product->id)
-            ->where('status', 'AVAILABLE')
-            ->first();
+        // Optional explicit replacement unit — may be any AVAILABLE unit of ANY product
+        // (e.g. when the claimed model is discontinued and its own stock is exhausted).
+        if ($request->filled('replacement_item_id')) {
+            $request->validate([
+                'replacement_item_id' => 'required|integer|exists:inventory_items,id',
+            ]);
+
+            $availableItem = InventoryItem::where('id', $request->input('replacement_item_id'))
+                ->where('status', 'AVAILABLE')
+                ->first();
+
+            if (!$availableItem) {
+                return response()->json(['message' => 'Unit pengganti yang dipilih tidak tersedia (bukan status AVAILABLE).'], 422);
+            }
+
+            if ($availableItem->id === $oldItem->id) {
+                return response()->json(['message' => 'Unit pengganti tidak boleh unit yang sama dengan unit yang diklaim.'], 422);
+            }
+        } else {
+            // Find an available item to use as replacement (same product auto-pick)
+            $availableItem = InventoryItem::where('product_id', $product->id)
+                ->where('status', 'AVAILABLE')
+                ->first();
+        }
 
         if (!$availableItem) {
             return response()->json(['message' => 'Tidak ada stok tersedia untuk penggantian.'], 422);
@@ -512,8 +532,9 @@ class ClaimController extends Controller
             $originalDoNumber = $oldItem->stockOut?->do_number ?? null;
 
             // 1. Create StockOut record with original invoice, DO and type CLAIM
+            //    product_id follows the replacement unit's actual product (cross-product swap safe)
             $stockOut = \App\Models\StockOut::create([
-                'product_id'              => $claim->product_id,
+                'product_id'              => $availableItem->product_id ?? $claim->product_id,
                 'type'                    => 'CLAIM',
                 'qty'                     => 1,
                 'buyer_id'                => $oldItem->buyer_id,

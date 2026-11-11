@@ -17,6 +17,7 @@ use App\Http\Controllers\Api\UserController;
 use App\Http\Controllers\Api\MenuRoleController;
 use App\Http\Controllers\Api\ReturnOrderController;
 use App\Http\Controllers\Api\MarketAnalyticsController;
+use App\Http\Controllers\Api\BrandController;
 use Illuminate\Support\Facades\Route;
 
 // ─── Public ──────────────────────────────────────────────────────────
@@ -72,6 +73,10 @@ Route::middleware('auth:sanctum')->group(function () {
         ->middleware('role');
     Route::put('/products/{product}', [ProductController::class, 'update'])
         ->middleware('role');
+    Route::put('/products/{product}/discontinue', [ProductController::class, 'discontinue'])
+        ->middleware('role');
+    Route::put('/products/{product}/reactivate', [ProductController::class, 'reactivate'])
+        ->middleware('role');
     Route::delete('/products/{product}', [ProductController::class, 'destroy'])
         ->middleware('role');
 
@@ -82,6 +87,8 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/inventory/lookup-by-sn', [InventoryController::class, 'lookupBySn']);
     Route::get('/inventory/battery-customers', [InventoryController::class, 'batteryCustomers']);
     Route::get('/inventory/{productId}/detail', [InventoryController::class, 'detail']);
+    Route::get('/inventory/available-units', [InventoryController::class, 'availableUnits'])
+        ->middleware('role');
     Route::get('/inventory/invoice/{number}', [InventoryController::class, 'invoiceDetail']);
     Route::put('/inventory/items/{id}/serial-number', [InventoryController::class, 'updateSerialNumber'])
         ->middleware('role');
@@ -112,6 +119,8 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('/stock-ins/import-csv', [StockInController::class, 'importCsv'])
         ->middleware('role');
     Route::put('/stock-ins/{stockIn}', [StockInController::class, 'update'])
+        ->middleware('role');
+    Route::delete('/stock-ins/{stockIn}', [StockInController::class, 'destroy'])
         ->middleware('role');
 
     // Stock Out
@@ -158,6 +167,8 @@ Route::middleware('auth:sanctum')->group(function () {
 
     // Sales Orders
     Route::get('/sales-orders', [SalesOrderController::class, 'index']);
+    Route::get('/sales-orders/completed-stats', [SalesOrderController::class, 'completedStats']);
+    Route::get('/sales-orders/by-so/{so_number}', [SalesOrderController::class, 'showBySoNumber']);
     Route::get('/sales-orders/{salesOrder}', [SalesOrderController::class, 'show']);
     Route::post('/sales-orders', [SalesOrderController::class, 'store'])
         ->middleware('role');
@@ -226,6 +237,8 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::get('/analytics/warranty-ratio', [AnalyticsController::class, 'warrantyRatio']);
         Route::get('/analytics/market', [MarketAnalyticsController::class, 'getAnalytics']);
         Route::get('/analytics/drm-targets', [MarketAnalyticsController::class, 'drmTargets']);
+        Route::get('/analytics/customers', [MarketAnalyticsController::class, 'customers']);
+        Route::get('/analytics/products', [MarketAnalyticsController::class, 'products']);
     });
 
     // Users (list for multiple roles, CRUD for superadmin/admin_accounting)
@@ -266,6 +279,8 @@ Route::middleware('auth:sanctum')->group(function () {
         ->middleware('role');
     Route::put('/customers/{user}/yearly-targets', [CustomerProfileController::class, 'updateYearlyTargets'])
         ->middleware('role');
+    Route::patch('/customers/{user}/toggle-active', [CustomerProfileController::class, 'toggleActive'])
+        ->middleware('role');
 
     // Customers (read data)
     Route::get('/customers', [UserController::class, 'myCustomers'])
@@ -276,6 +291,15 @@ Route::middleware('auth:sanctum')->group(function () {
     // Areas
     Route::get('/areas', function () {
         return response()->json(\App\Models\Area::all());
+    });
+
+    // Brands
+    Route::get('/brands', [BrandController::class, 'index']);
+    Route::middleware('role')->group(function () {
+        Route::get('/brands/manage', [BrandController::class, 'manage']);
+        Route::post('/brands', [BrandController::class, 'store']);
+        Route::put('/brands/{brand}', [BrandController::class, 'update']);
+        Route::delete('/brands/{brand}', [BrandController::class, 'destroy']);
     });
 
     // Returns

@@ -66,7 +66,14 @@ class PurchaseOrderController extends Controller
     {
         $request->validate([
             'po_number'  => 'nullable|string|max:100|unique:purchase_orders,po_number',
-            'product_id' => 'required|exists:products,id',
+            'product_id' => [
+                'required', 'exists:products,id',
+                function ($attribute, $value, $fail) {
+                    if (Product::find($value)?->status === Product::STATUS_DISCONTINUED) {
+                        $fail('Produk sudah didiscontinue dan tidak dapat di-PO.');
+                    }
+                },
+            ],
             'qty'        => 'required|integer|min:1',
         ]);
 
@@ -94,7 +101,14 @@ class PurchaseOrderController extends Controller
     public function generate(Request $request)
     {
         $request->validate([
-            'product_id' => 'required|exists:products,id',
+            'product_id' => [
+                'required', 'exists:products,id',
+                function ($attribute, $value, $fail) {
+                    if (Product::find($value)?->status === Product::STATUS_DISCONTINUED) {
+                        $fail('Produk sudah didiscontinue dan tidak dapat di-PO.');
+                    }
+                },
+            ],
             'qty' => 'required|integer|min:1',
             'supplier_name' => 'nullable|string',
         ]);
@@ -129,17 +143,31 @@ class PurchaseOrderController extends Controller
 
         $products = Product::withCount(['inventoryItems' => function ($q) {
             $q->where('status', 'AVAILABLE');
-        }])->get();
+        }])
+            ->where('status', '!=', Product::STATUS_DISCONTINUED)
+            ->get();
 
         $preview = [];
 
         foreach ($products as $product) {
-            // SO Bulanan (Sum of SO qty in selected month/year)
-            $soBulanan = \App\Models\SalesOrder::where('product_id', $product->id)
-                ->where('status', '!=', 'CANCELLED')
-                ->whereMonth('created_at', $month)
-                ->whereYear('created_at', $year)
-                ->sum('qty');
+            // SO per month: 6 periods (1 selected month + 5 previous months), oldest -> newest
+            $periodBase = \Carbon\Carbon::createFromDate($year, $month, 1);
+            $soPeriods = [];
+            for ($i = 5; $i >= 0; $i--) {
+                $period = $periodBase->copy()->subMonths($i);
+                $monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+                $soPeriods[] = [
+                    'year'  => $period->year,
+                    'month' => $period->month,
+                    'label' => $monthNames[$period->month - 1] . ' ' . substr($period->format('Y'), -2),
+                    'so'    => \App\Models\SalesOrder::where('product_id', $product->id)
+                        ->where('status', '!=', 'CANCELLED')
+                        ->whereYear('created_at', $period->year)
+                        ->whereMonth('created_at', $period->month)
+                        ->sum('qty'),
+                ];
+            }
+            $soBulanan = $soPeriods[5]['so'];
 
             // Average Sales (Past 6 months before selected month/year divided by 6)
             $endDate = \Carbon\Carbon::createFromDate($year, $month, 1)->endOfMonth();
@@ -177,6 +205,7 @@ class PurchaseOrderController extends Controller
                 'part_code' => $product->sn_code ?? $product->sku ?? 'SN-UNKNOWN',
                 'part_name' => $product->name,
                 'so_bulanan' => $soBulanan,
+                'so_periods' => $soPeriods,
                 'avg_sales' => $avgSales,
                 'moving_category' => $category,
                 'inventory' => $product->inventory_items_count,
@@ -200,6 +229,11 @@ class PurchaseOrderController extends Controller
         $created = [];
         $poNumber = PurchaseOrder::generatePONumber();
         foreach ($request->orders as $order) {
+            // Skip products discontinued after the preview was generated
+            if (Product::find($order['product_id'])?->status === Product::STATUS_DISCONTINUED) {
+                continue;
+            }
+
             $po = PurchaseOrder::create([
                 'po_number' => $poNumber,
                 'product_id' => $order['product_id'],

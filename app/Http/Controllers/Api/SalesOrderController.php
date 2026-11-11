@@ -19,10 +19,10 @@ class SalesOrderController extends Controller
                 $reason = $ret->reason ?? '';
 
                 // 1. Check for whole SO returns
-                if (preg_match('/\[RETURN SO:\s*(SO-[\w-]+)\]/i', $reason, $matches) || 
+                if (preg_match('/\[RETURN SO:\s*(SO-[\w-]+)\]/i', $reason, $matches) ||
                     preg_match('/\[RETUR SO:\s*(SO-[\w-]+)\]/i', $reason, $matches)) {
                     $soNumber = $matches[1];
-                    
+
                     $soItems = SalesOrder::where('so_number', $soNumber)->get();
                     foreach ($soItems as $soItem) {
                         /** @var \App\Models\SalesOrder $soItem */
@@ -36,7 +36,7 @@ class SalesOrderController extends Controller
                 }
 
                 // 2. Check for specific SN / DO returns
-                if (preg_match('/SN:\s*([^\s|\]]+)/i', $reason, $snMatches) && 
+                if (preg_match('/SN:\s*([^\s|\]]+)/i', $reason, $snMatches) &&
                     preg_match('/DO:\s*([^\s|]+)/i', $reason, $doMatches)) {
 
                     $sn = $snMatches[1];
@@ -99,7 +99,7 @@ class SalesOrderController extends Controller
                     ->pluck('reason');
 
                 foreach ($returns as $reason) {
-                    if (preg_match('/\[RETURN SO:\s*(SO-[\w-]+)\]/i', $reason, $matches) || 
+                    if (preg_match('/\[RETURN SO:\s*(SO-[\w-]+)\]/i', $reason, $matches) ||
                         preg_match('/\[RETUR SO:\s*(SO-[\w-]+)\]/i', $reason, $matches)) {
                         $returnedSoNumbers[] = $matches[1];
                     }
@@ -126,9 +126,55 @@ class SalesOrderController extends Controller
         $salesOrders = $query->latest()->get();
         foreach ($salesOrders as $so) {
             $this->computeDynamicQuantities($so);
+
+            $so->completed_qty = \Illuminate\Support\Facades\DB::table('delivery_orders')
+            ->where('sales_order_id', $so->id)
+            ->where('status', 'DELIVERED')
+            ->sum('qty_ready');
+
+            $so->waiting_approval_qty = \Illuminate\Support\Facades\DB::table('delivery_orders')
+            ->where('sales_order_id', $so->id)
+            ->where('status', 'WAITING_APPROVAL')
+            ->sum('qty_ready');
+
+            $so->bo_hold_qty = \Illuminate\Support\Facades\DB::table('delivery_orders')
+            ->where('sales_order_id', $so->id)
+            ->where('status', 'HOLD')
+            ->sum('qty_hold');
+
         }
 
+
         return response()->json($salesOrders);
+    }
+
+    /**
+     * GET /sales-orders/completed-stats
+     * Completed KPI based on when the DO was actually delivered (realtime),
+     * not when the SO was created. Falls back to updated_at for legacy rows
+     * without delivery_date. Deliveries of cancelled SOs still count.
+     */
+    public function completedStats(Request $request)
+    {
+        $dateCol = 'COALESCE(delivery_date, DATE(updated_at))';
+
+        $query = \Illuminate\Support\Facades\DB::table('delivery_orders')
+            ->where('status', 'DELIVERED');
+
+        if ($request->filled('date')) {
+            $query->whereRaw("$dateCol = ?", [$request->input('date')]);
+        } else {
+            if ($request->filled('month')) {
+                $query->whereRaw("EXTRACT(MONTH FROM $dateCol) = ?", [(int) $request->input('month')]);
+            }
+            if ($request->filled('year')) {
+                $query->whereRaw("EXTRACT(YEAR FROM $dateCol) = ?", [(int) $request->input('year')]);
+            }
+        }
+
+        return response()->json([
+            'completed_qty' => (int) $query->sum('qty_ready'),
+        ]);
     }
 
     public function store(Request $request)
@@ -162,9 +208,7 @@ class SalesOrderController extends Controller
             $targetUser = User::find($requesterId);
             $targetProfile = $targetUser?->customerProfile;
             if ($targetUser?->role === 'customer' && $targetProfile) {
-                $allowedBrands = [];
-                if ($targetProfile->brand_enerbion) $allowedBrands[] = 'Enerbion';
-                if ($targetProfile->brand_xinergy) $allowedBrands[] = 'Xinergy';
+                $allowedBrands = $targetProfile->brands()->pluck('brands.name')->all();
 
                 foreach ($request->items as $item) {
                     $product = \App\Models\Product::find($item['product_id']);
@@ -172,6 +216,16 @@ class SalesOrderController extends Controller
                         return response()->json(['message' => "Customer tidak memiliki akses untuk brand {$product->brand}."], 403);
                     }
                 }
+            }
+
+            // Block orders for discontinued products
+            $discontinued = \App\Models\Product::whereIn('id', collect($request->items)->pluck('product_id')->unique())
+                ->where('status', \App\Models\Product::STATUS_DISCONTINUED)
+                ->pluck('name');
+            if ($discontinued->isNotEmpty()) {
+                return response()->json([
+                    'message' => 'Tipe baterai sudah didiscontinue dan tidak dapat dipesan: ' . $discontinued->implode(', ') . '.'
+                ], 422);
             }
 
             \Illuminate\Support\Facades\DB::transaction(function() use ($request, $type, $status, $soNumber, $requesterId, &$createdSos) {
@@ -198,7 +252,7 @@ class SalesOrderController extends Controller
 
                     // ALWAYS calculate DOs and Reserve Stock upon creation (Booking Otomatis)
                     $this->processDeliveryOrder($so);
-                    
+
                     $createdSos[] = $so;
                 }
 
@@ -239,6 +293,14 @@ class SalesOrderController extends Controller
         $canCreateForOthers = in_array($request->user()->role, ['superadmin', 'developer', 'admin_accounting', 'direktur', 'DRM', 'DDM']);
         if (!$canCreateForOthers && $targetCustomerId != $request->user()->id) {
             $targetCustomerId = $request->user()->id;
+        }
+
+        // Block orders for discontinued products
+        $legacyProduct = \App\Models\Product::find($request->product_id);
+        if ($legacyProduct && $legacyProduct->status === \App\Models\Product::STATUS_DISCONTINUED) {
+            return response()->json([
+                'message' => "Tipe baterai {$legacyProduct->name} sudah didiscontinue dan tidak dapat dipesan."
+            ], 422);
         }
 
         $soData = [
@@ -491,29 +553,42 @@ class SalesOrderController extends Controller
 
         // For backwards compatibility, if they cancel the SO it should cancel DOs
         if ($request->status === 'CANCELLED') {
-            \Illuminate\Support\Facades\DB::transaction(function() use ($salesOrder) {
+            $doIds = \Illuminate\Support\Facades\DB::table('delivery_orders')
+                ->where('sales_order_id', $salesOrder->id)
+                ->where('status', '!=', 'DELIVERED')
+                ->pluck('id');
+
+            $hasDelivered = \Illuminate\Support\Facades\DB::table('delivery_orders')
+                ->where('sales_order_id', $salesOrder->id)
+                ->where('status', 'DELIVERED')
+                ->exists();
+
+            if ($hasDelivered && $doIds->isEmpty()) {
+                return response()->json(['message' => 'Sales Order ini sudah dikirim seluruhnya dan tidak dapat dibatalkan.'], 422);
+            }
+
+            \Illuminate\Support\Facades\DB::transaction(function() use ($salesOrder, $doIds) {
                 $salesOrder->update(['status' => 'CANCELLED']);
-                
-                $doIds = \Illuminate\Support\Facades\DB::table('delivery_orders')
-                    ->where('sales_order_id', $salesOrder->id)
-                    ->pluck('id');
 
                 \Illuminate\Support\Facades\DB::table('delivery_orders')
                     ->whereIn('id', $doIds)
                     ->update(['status' => 'CANCELLED', 'updated_at' => now()]);
-                
-                // RELEASE RESERVED STOCK
+
                 \Illuminate\Support\Facades\DB::table('inventory_items')
                     ->whereIn('reserved_for_do_id', $doIds)
+                    ->where('status', 'RESERVED')
                     ->update([
                         'status' => 'AVAILABLE',
-                        'reserved_for_do_id' => null
+                        'reserved_for_do_id' => null,
+                        'updated_at' => now(),
                     ]);
-                // Trigger re-allocation for other orders now that stock is released
-                $stockInCtrl = new \App\Http\Controllers\Api\StockInController();
-                $stockInCtrl->autoAllocateHoldDOs($salesOrder->product_id);
+
+                self::syncStatus($salesOrder->id);
             });
-            
+
+            $stockInCtrl = new \App\Http\Controllers\Api\StockInController();
+            $stockInCtrl->autoAllocateHoldDOs($salesOrder->product_id);
+
             // Record Audit Log
             \App\Models\AuditLog::record(
                 'updated',
@@ -623,8 +698,8 @@ class SalesOrderController extends Controller
     {
         $so = SalesOrder::find($soId);
         if (!$so) return;
-        
-        if ($so->status === 'PENDING') return; // Do not auto-cancel PENDING SO
+
+        if (in_array($so->status, ['PENDING', 'RETURN'])) return; // Do not auto-change PENDING/RETURN SO
 
         $totalDOs = \Illuminate\Support\Facades\DB::table('delivery_orders')
             ->where('sales_order_id', $soId)
@@ -637,9 +712,14 @@ class SalesOrderController extends Controller
 
         $activeDOs = $totalDOs - $cancelledDOs; // DOs that are NOT cancelled (includes HOLD, DELIVERING, etc.)
 
-        $totalDelivered = \Illuminate\Support\Facades\DB::table('delivery_orders')
+        $totalAllocated = \Illuminate\Support\Facades\DB::table('delivery_orders')
             ->where('sales_order_id', $soId)
             ->whereNotIn('status', ['CANCELLED'])
+            ->sum('qty_ready');
+
+        $totalDelivered = \Illuminate\Support\Facades\DB::table('delivery_orders')
+            ->where('sales_order_id', $soId)
+            ->where('status', 'DELIVERED')
             ->sum('qty_ready');
 
         $totalHold = \Illuminate\Support\Facades\DB::table('delivery_orders')
@@ -668,7 +748,7 @@ class SalesOrderController extends Controller
 
         $so->update([
             'status'        => $newStatus,
-            'fulfilled_qty' => $totalDelivered,
+            'fulfilled_qty' => $totalAllocated,
             'hold_qty'      => $totalHold,
             'updated_at'    => now()
         ]);
@@ -841,6 +921,48 @@ class SalesOrderController extends Controller
         $salesOrder->load(['product', 'requester', 'approver', 'customer']);
         $this->computeDynamicQuantities($salesOrder);
         return response()->json($salesOrder);
+    }
+
+    /**
+     * GET /sales-orders/by-so/{so_number}
+     * Surat Jalan berdasarkan data SO (bukan DO).
+     * Menggabungkan semua item pada so_number yang sama.
+     */
+    public function showBySoNumber($so_number)
+    {
+        $sos = SalesOrder::with(['product', 'customer.customerProfile'])
+            ->where('so_number', $so_number)
+            ->get();
+
+        if ($sos->isEmpty()) {
+            return response()->json(['message' => 'SO tidak ditemukan'], 404);
+        }
+
+        $first = $sos->first();
+        $this->computeDynamicQuantities($first);
+
+        $items = $sos->map(function ($so) {
+            return [
+                'kode' => $so->product?->sn_code,
+                'nama' => $so->product?->name,
+                'ket'  => $so->notes ?: ucfirst(str_replace('_', ' ', $so->type)),
+                'qty'  => (int) $so->qty,
+                'satuan' => 'Pcs',
+            ];
+        });
+
+        $customer = $first->customer;
+
+        return response()->json([
+            'so_number' => $first->so_number,
+            'created_at' => $first->created_at,
+            'requester_name' => $first->requester?->name,
+            'customer_name' => $customer?->name,
+            'requester_address' => $customer?->customerProfile?->alamat ?? 'Alamat tidak tersedia',
+            'memo' => $first->notes ?? '-',
+            'items' => $items,
+            'pesan' => 'PEMBAYARAN DIANGGAP SAH APABILA DANA SUDAH MASUK DI REKENING PT. MAJESTY ENERBION NUSANTARA',
+        ]);
     }
 }
 

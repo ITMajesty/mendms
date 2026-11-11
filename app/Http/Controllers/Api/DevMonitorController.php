@@ -185,6 +185,7 @@ class DevMonitorController extends Controller
             ['name' => 'return_orders', 'label' => 'Returns', 'count' => DB::table('return_orders')->count()],
             ['name' => 'users', 'label' => 'Users', 'count' => DB::table('users')->count()],
             ['name' => 'areas', 'label' => 'Areas (Dropdown)', 'count' => DB::table('areas')->count()],
+            ['name' => 'brands', 'label' => 'Brands (Distributor)', 'count' => DB::table('brands')->count()],
             ['name' => 'audit_logs', 'label' => 'Audit Logs', 'count' => DB::table('audit_logs')->count()],
         ];
 
@@ -224,6 +225,19 @@ class DevMonitorController extends Controller
         $this->validateDeveloper($request);
         
         $data = $request->except(['id', 'created_at', 'updated_at']);
+
+        if ($table === 'brands') {
+            $data['name'] = trim((string) ($data['name'] ?? ''));
+            if ($data['name'] === '') {
+                return response()->json(['message' => 'Nama brand wajib diisi.'], 422);
+            }
+            $data['slug'] = (string) ($data['slug'] ?? \Illuminate\Support\Str::slug($data['name']));
+            if (empty($data['slug'])) $data['slug'] = \Illuminate\Support\Str::slug($data['name']);
+            if (array_key_exists('is_active', $data)) {
+                $data['is_active'] = filter_var($data['is_active'], FILTER_VALIDATE_BOOLEAN) ? true : false;
+            }
+        }
+
         $id = DB::table($table)->insertGetId($data);
 
         return response()->json(['message' => "Data baru berhasil ditambahkan ke tabel $table dengan ID: $id", 'id' => $id]);
@@ -238,6 +252,25 @@ class DevMonitorController extends Controller
         $this->validateDeveloper($request);
 
         $data = $request->except(['id', 'created_at', 'updated_at']);
+
+        if ($table === 'brands') {
+            if (isset($data['name'])) {
+                $data['name'] = trim((string) $data['name']);
+                if ($data['name'] === '') {
+                    return response()->json(['message' => 'Nama brand wajib diisi.'], 422);
+                }
+                if (empty($data['slug'])) {
+                    $data['slug'] = \Illuminate\Support\Str::slug($data['name']);
+                }
+            }
+            if ($request->has('slug')) {
+                $data['slug'] = trim((string) $request->slug);
+            }
+            if (array_key_exists('is_active', $data)) {
+                $data['is_active'] = filter_var($data['is_active'], FILTER_VALIDATE_BOOLEAN) ? true : false;
+            }
+        }
+
         DB::table($table)->where('id', $id)->update($data);
 
         return response()->json(['message' => "Data ID $id di tabel $table berhasil diperbarui."]);
@@ -288,6 +321,11 @@ class DevMonitorController extends Controller
                 case 'sales_orders':
                     // Hapus Delivery Orders yang terkait dengan SO ini
                     DB::table('delivery_orders')->where('sales_order_id', $id)->delete();
+                    break;
+
+                case 'brands':
+                    // Lepas relasi brand dari seluruh profil customer
+                    DB::table('brand_customer_profile')->where('brand_id', $id)->delete();
                     break;
             }
 

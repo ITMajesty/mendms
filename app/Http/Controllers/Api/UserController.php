@@ -44,9 +44,9 @@ class UserController extends Controller
     public function myCustomers(Request $request)
     {
         $user = $request->user();
-        $query = User::with(['areas', 'customerProfile.drm'])->where('role', 'customer');
+        $query = User::with(['areas', 'customerProfile.drm', 'customerProfile.brands'])->where('role', 'customer');
 
-        if (!$user->isGod() && $user->role === 'DRM') {
+        if (!$user->isGod() && $user->role === 'DRM' && !$request->boolean('all')) {
             $query->whereHas('customerProfile', function($q) use ($user) {
                 $q->where('drm_id', $user->id);
             });

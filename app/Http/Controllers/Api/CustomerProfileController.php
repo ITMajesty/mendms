@@ -16,7 +16,7 @@ class CustomerProfileController extends Controller
     public function show(User $user)
     {
         $profile = $user->customerProfile()
-            ->with(['approvedByManager', 'approvedByDirector'])
+            ->with(['approvedByManager', 'approvedByDirector', 'brands'])
             ->first();
 
         return response()->json([
@@ -45,6 +45,8 @@ class CustomerProfileController extends Controller
             'top_hari'                    => 'nullable',
             'brand_enerbion'              => 'boolean',
             'brand_xinergy'               => 'boolean',
+            'brand_ids'                   => 'nullable|array',
+            'brand_ids.*'                 => 'exists:brands,id',
             'credit_limit_1'              => 'nullable|numeric',
             'credit_limit_2'              => 'nullable|numeric',
             'credit_limit_3'              => 'nullable|numeric',
@@ -76,6 +78,7 @@ class CustomerProfileController extends Controller
             'doc_foto_tampak_depan_dekat' => 'boolean',
             'doc_foto_tampak_depan_jauh'  => 'boolean',
             'doc_foto_tampak_samping'     => 'boolean',
+            'isActive'                    => 'sometimes|boolean',
         ]);
 
         // Handle photo uploads for each document
@@ -110,7 +113,7 @@ class CustomerProfileController extends Controller
         $data['target_perbulan_1'] = (int) ($request->target_perbulan_1 ?? 0);
         $data['target_perbulan_2'] = (int) ($request->target_perbulan_2 ?? 0);
         $data['target_perbulan_3'] = (int) ($request->target_perbulan_3 ?? 0);
-        
+
         // Initial status for submission: starts with DDM approval
         $status = 'PENDING_DDM';
 
@@ -135,11 +138,29 @@ class CustomerProfileController extends Controller
 
         $user->update(['approval_status' => $status]);
 
+        // Brand assignment: prefer brand_ids (pivot), fallback to legacy booleans.
+        if ($request->has('brand_ids')) {
+            $brandIds = is_array($request->brand_ids)
+                ? array_map('intval', $request->brand_ids)
+                : array_map('intval', explode(',', (string) $request->brand_ids));
+            $profile->brands()->sync($brandIds);
+
+            // Keep legacy boolean columns in sync so older readers still work
+            $data['brand_enerbion'] = in_array(\App\Models\Brand::where('name', 'Enerbion')->value('id'), $brandIds);
+            $data['brand_xinergy']  = in_array(\App\Models\Brand::where('name', 'Xinergy')->value('id'), $brandIds);
+            $profile->update($data);
+        } elseif ($request->has('brand_enerbion') || $request->has('brand_xinergy')) {
+            $ids = [];
+            if ($request->boolean('brand_enerbion')) $ids[] = \App\Models\Brand::where('name', 'Enerbion')->value('id');
+            if ($request->boolean('brand_xinergy'))  $ids[] = \App\Models\Brand::where('name', 'Xinergy')->value('id');
+            $profile->brands()->sync(array_values(array_filter($ids)));
+        }
+
         // Sync areas if provided
         if ($request->has('area_ids')) {
             $areaIds = is_array($request->area_ids) ? $request->area_ids : explode(',', $request->area_ids);
             $user->areas()->sync($areaIds);
-            
+
             // Also update the primary area_id for backward compatibility
             if (!empty($areaIds)) {
                 $user->update(['area_id' => $areaIds[0]]);
@@ -168,6 +189,28 @@ class CustomerProfileController extends Controller
         ], 201);
     }
 
+    //Toggle Cust
+    public function toggleActive(User $user)
+    {
+        $customer = CustomerProfile::where('user_id', $user->id)->first();
+
+        if (!$customer) {
+            return response()->json([
+                'message' => 'Customer profile tidak ditemukan'
+            ], 404);
+        }
+
+        $customer->update([
+            'isActive' => !$customer->isActive
+        ]);
+
+        return response()->json([
+            'message' => $customer->isActive
+                ? 'Customer diaktifkan'
+                : 'Customer dinonaktifkan'
+        ]);
+    }
+
     /**
      * PUT /customers/{user}/approve-ddm
      * DDM approves → escalates to Operasional (admin role)
@@ -187,7 +230,7 @@ class CustomerProfileController extends Controller
                 'nama_pt' => $user->name,
             ]);
         }
-        
+
         if ($profile->status !== 'PENDING_DDM') {
             return response()->json(['message' => 'Profil tidak dalam status PENDING_DDM.'], 422);
         }
@@ -223,7 +266,7 @@ class CustomerProfileController extends Controller
         } else {
             // REJECT
             $profile = $this->rollbackProfile($profile, $request->notes);
-            
+
             // Notify Submitter (DRM)
             if ($profile->drm_id) {
                 Notification::send($profile->drm_id, 'customer_profile_ddm_rejected', 'Profil Customer Ditolak DDM',
@@ -285,7 +328,7 @@ class CustomerProfileController extends Controller
         } else {
             // Rollback
             $profile = $this->rollbackProfile($profile, $request->notes);
-            
+
             // Notify DRM (assigned to profile) + DDM
             $notifyIds = array_filter([$profile->drm_id, ...User::where('role', 'DDM')->pluck('id')->toArray()]);
             foreach (array_unique($notifyIds) as $uid) {
@@ -296,7 +339,7 @@ class CustomerProfileController extends Controller
             }
 
             return response()->json([
-                'message' => $profile->last_approved_data 
+                'message' => $profile->last_approved_data
                     ? 'Profil ditolak Operasional. Data dikembalikan ke versi terakhir yang disetujui.'
                     : 'Profil ditolak Operasional. Silakan revisi.',
                 'profile' => $profile,
@@ -350,7 +393,7 @@ class CustomerProfileController extends Controller
         } else {
             // Rollback
             $profile = $this->rollbackProfile($profile, $request->notes);
-            
+
             // Notify DRM + DDM
             $notifyIds = array_filter([$profile->drm_id, ...User::where('role', 'DDM')->pluck('id')->toArray()]);
             foreach (array_unique($notifyIds) as $uid) {
@@ -361,7 +404,7 @@ class CustomerProfileController extends Controller
             }
 
             return response()->json([
-                'message' => $profile->last_approved_data 
+                'message' => $profile->last_approved_data
                     ? 'Profil ditolak Accounting. Data dikembalikan ke versi terakhir yang disetujui.'
                     : 'Profil ditolak Accounting. Silakan revisi.',
                 'profile' => $profile,
@@ -439,7 +482,7 @@ class CustomerProfileController extends Controller
             // Reject: reset to DRAFT
             // Rollback
             $profile = $this->rollbackProfile($profile, $request->notes);
-            
+
             // Notify DRM + DDM
             $notifyIds = array_filter([$profile->drm_id, ...User::where('role', 'DDM')->pluck('id')->toArray()]);
             foreach (array_unique($notifyIds) as $uid) {
@@ -450,7 +493,7 @@ class CustomerProfileController extends Controller
             }
 
             return response()->json([
-                'message' => $profile->last_approved_data 
+                'message' => $profile->last_approved_data
                     ? 'Profil ditolak Direktur. Data dikembalikan ke versi terakhir yang disetujui.'
                     : 'Profil ditolak Direktur. Silakan revisi.',
                 'profile' => $profile,
@@ -469,19 +512,19 @@ class CustomerProfileController extends Controller
                 'rejection_reason' => $notes
             ]);
             $profile->user->update(['approval_status' => 'DRAFT']);
-            
+
             \App\Models\AuditLog::record('updated', 'Customers', "Profil ditolak (Draft): {$profile->user->name}", [], ['status' => 'DRAFT'], $profile->user_id);
             return $profile->fresh();
         }
 
         $oldData = (array) $profile->last_approved_data;
         unset($oldData['id'], $oldData['user_id'], $oldData['last_approved_data']);
-        
+
         $oldData['status']           = 'APPROVED';
         $oldData['rejection_reason'] = $notes; // Keep the reason even in rollback
-        
+
         $profile->update($oldData);
-        
+
         // Rollback Areas on User
         if (isset($oldData['area_ids'])) {
             $profile->user->areas()->sync($oldData['area_ids']);
@@ -491,7 +534,7 @@ class CustomerProfileController extends Controller
         }
 
         $profile->user->update(['approval_status' => 'ACTIVE']);
-        
+
         \App\Models\AuditLog::record('updated', 'Customers', "Profil ditolak (Rollback ke Aktif): {$profile->user->name}", [], ['status' => 'ACTIVE'], $profile->user_id);
         return $profile->fresh();
     }
@@ -535,7 +578,7 @@ class CustomerProfileController extends Controller
         }
 
         $year = $request->input('year', date('Y'));
-        $brand = $request->input('brand', 'Enerbion');
+        $brand = $request->input('brand', \App\Models\Brand::orderBy('name')->value('name') ?? 'Enerbion');
 
         $target = \App\Models\CustomerMonthlyTarget::firstOrCreate(
             ['customer_id' => $user->id, 'year' => $year, 'brand' => $brand],
@@ -574,6 +617,10 @@ class CustomerProfileController extends Controller
      */
     public function updateYearlyTargets(Request $request, User $user)
     {
+        if ($request->user()?->isDRM()) {
+            return response()->json(['message' => 'DRM hanya dapat melihat target.'], 403);
+        }
+
         $data = $request->validate([
             'year' => 'required|integer',
             'brand' => 'required|string',

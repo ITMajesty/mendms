@@ -33,6 +33,7 @@ class CustomerProfile extends Model
         'approved_by_accounting_id', 'approved_at_accounting',
         'director_approval_notes', 'accounting_approval_notes',
         'status', 'revision', 'last_approved_data',
+        'isActive'
     ];
 
     protected $casts = [
@@ -55,11 +56,17 @@ class CustomerProfile extends Model
         'approved_at_operasional'     => 'datetime',
         'approved_at_accounting'      => 'datetime',
         'last_approved_data'          => 'array',
+        'isActive'                    => 'boolean',
     ];
 
     public function user()
     {
         return $this->belongsTo(User::class);
+    }
+
+    public function brands()
+    {
+        return $this->belongsToMany(Brand::class);
     }
 
     public function drm()

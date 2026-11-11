@@ -25,6 +25,7 @@ class MenuSeeder extends Seeder
             ['name' => 'Market Targets',     'icon' => 'Target',          'route' => '/targets',            'order' => 12],
             ['name' => 'Scrap Management',   'icon' => 'Trash2',          'route' => '/scrap-management',   'order' => 13],
             ['name' => 'Returns',            'icon' => 'RotateCcw',       'route' => '/returns',            'order' => 14],
+            ['name' => 'Brands',             'icon' => 'Tags',            'route' => '/brands',            'order' => 15],
             ['name' => 'Users',              'icon' => 'UserCog',         'route' => '/users',              'order' => 99],
             ['name' => 'Audit Log',          'icon' => 'ScrollText',      'route' => '/audit-logs',         'order' => 100],
         ];

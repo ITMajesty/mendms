@@ -36,9 +36,7 @@ class ProductController extends Controller
             $targetUser = \App\Models\User::with('customerProfile')->find($targetUserId);
             $profile = $targetUser?->customerProfile;
             if ($profile) {
-                $allowedBrands = [];
-                if ($profile->brand_enerbion) $allowedBrands[] = 'Enerbion';
-                if ($profile->brand_xinergy) $allowedBrands[] = 'Xinergy';
+                $allowedBrands = $profile->brands()->pluck('brands.name')->all();
                 
                 if (!empty($allowedBrands)) {
                     $query->where(function($q) use ($allowedBrands) {
@@ -91,7 +89,123 @@ class ProductController extends Controller
             $product->id
         );
 
-        return response()->json($product, 201);
+        return response()->json($product);
+    }
+
+    /**
+     * Discontinue a product: still visible to customers, but no longer orderable.
+     * Remaining stock can only leave via claim/warranty replacement.
+     */
+    public function discontinue(Request $request, Product $product)
+    {
+        if (!$this->canDiscontinue($request->user())) {
+            return response()->json(['message' => 'Hanya Superadmin dan Direktur yang dapat mendiscontinue tipe baterai.'], 403);
+        }
+
+        if ($product->status === Product::STATUS_DISCONTINUED) {
+            return response()->json(['message' => 'Tipe baterai sudah berstatus DISCONTINUED.'], 422);
+        }
+
+        $validated = $request->validate([
+            'reason' => 'nullable|string|max:500',
+        ]);
+
+        $oldValues = $product->toArray();
+
+        $product->update([
+            'status'              => Product::STATUS_DISCONTINUED,
+            'discontinued_at'     => now(),
+            'discontinued_by'     => $request->user()->id,
+            'discontinued_reason' => $validated['reason'] ?? null,
+        ]);
+
+        // Notify all customers with access to this brand
+        $this->notifyBrandCustomers($product, 'product_discontinued', 'Tipe Baterai Tidak Dijual Lagi',
+            "Tipe baterai {$product->name} ({$product->sn_code}) sudah tidak dijual. Pesanan baru tidak dapat dibuat. Klaim garansi & return tetap dilayani."
+        );
+
+        \App\Models\AuditLog::record(
+            'updated',
+            'Battery',
+            "Master Data: Mendiscontinue tipe baterai {$product->name} (Kode: {$product->sn_code})" . (!empty($validated['reason']) ? " | Alasan: {$validated['reason']}" : ''),
+            $oldValues,
+            $product->fresh()->toArray(),
+            $product->id
+        );
+
+        return response()->json(['message' => "Tipe baterai {$product->name} didiscontinue.", 'data' => $product->fresh()]);
+    }
+
+    /**
+     * Reactivate a discontinued product.
+     */
+    public function reactivate(Request $request, Product $product)
+    {
+        if (!$this->canDiscontinue($request->user())) {
+            return response()->json(['message' => 'Hanya Superadmin dan Direktur yang dapat mengaktifkan kembali tipe baterai.'], 403);
+        }
+
+        if ($product->status !== Product::STATUS_DISCONTINUED) {
+            return response()->json(['message' => 'Tipe baterai tidak sedang DISCONTINUED.'], 422);
+        }
+
+        $oldValues = $product->toArray();
+
+        $product->update([
+            'status'              => Product::STATUS_ACTIVE,
+            'discontinued_at'     => null,
+            'discontinued_by'     => null,
+            'discontinued_reason' => null,
+        ]);
+
+        $this->notifyBrandCustomers($product, 'product_reactivated', 'Tipe Baterai Aktif Kembali',
+            "Tipe baterai {$product->name} ({$product->sn_code}) kembali tersedia untuk pemesanan."
+        );
+
+        \App\Models\AuditLog::record(
+            'updated',
+            'Battery',
+            "Master Data: Mengaktifkan kembali tipe baterai {$product->name} (Kode: {$product->sn_code}).",
+            $oldValues,
+            $product->fresh()->toArray(),
+            $product->id
+        );
+
+        return response()->json(['message' => "Tipe baterai {$product->name} aktif kembali.", 'data' => $product->fresh()]);
+    }
+
+    private function canDiscontinue($user): bool
+    {
+        return in_array($user?->role, ['superadmin', 'developer', 'direktur']);
+    }
+
+    private function notifyBrandCustomers(Product $product, string $type, string $title, string $message): void
+    {
+        $brand = $product->brand;
+        if (!$brand) {
+            return;
+        }
+
+        $brandModel = \App\Models\Brand::where('name', $brand)->first();
+        if (!$brandModel) {
+            return;
+        }
+
+        $customers = \App\Models\User::where('role', 'customer')
+            ->whereHas('customerProfile.brands', function ($q) use ($brandModel) {
+                $q->where('brands.id', $brandModel->id);
+            })
+            ->get();
+
+        foreach ($customers as $customer) {
+            \App\Models\Notification::send(
+                $customer->id,
+                $type,
+                $title,
+                $message,
+                ['product_id' => $product->id]
+            );
+        }
     }
 
     public function update(Request $request, Product $product)

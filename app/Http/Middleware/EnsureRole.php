@@ -23,12 +23,12 @@ class EnsureRole
         $segment = $segments[0] ?? '';
 
         // 1. Superadmin & Developer bypass all role restrictions
-        if (in_array($user->role, ['superadmin', 'developer'])) {
+        if (in_array($user->role, ['superadmin', 'developer', 'direktur'])) {
             return $next($request);
         }
 
         // Warehouse, Operasional, Accounting, Direktur, and DRM get bypass for their core operational modules
-        if (in_array($user->role, ['warehouse', 'operasional', 'admin_accounting', 'direktur', 'drm']) && 
+        if (in_array($user->role, ['warehouse', 'operasional', 'admin_accounting', 'direktur', 'drm']) &&
             in_array($segment, ['inventory', 'delivery-orders', 'stock-outs', 'claims', 'products', 'sales-orders'])) {
             return $next($request);
         }
@@ -47,7 +47,7 @@ class EnsureRole
         $mapping = [
             'stock-ins'       => '/stock-in',
             'stock-outs'      => '/stock-out',
-            'purchase-orders' => '/purchase-orders',
+            'purchase-orders' => '/purchase-orders/generator',
             'sales-orders'    => '/sales-orders',
             'delivery-orders' => '/delivery-orders',
             'claims'          => '/claims',
@@ -65,7 +65,7 @@ class EnsureRole
         ];
 
         $targetRoute = $mapping[$segment] ?? '/' . $segment;
-        
+
         // Find menu
         $menu = \App\Models\Menu::where('route', $targetRoute)
             ->orWhere('route', ltrim($targetRoute, '/'))
@@ -106,7 +106,7 @@ class EnsureRole
                     // Allow if has update permission
                     if ($permission->can_update) {
                         $isAllowed = true;
-                    } 
+                    }
                     // OR allow if it's an approval/rejection route and they have those permissions
                     elseif ($permission->can_approve && str_contains($path, 'approve')) {
                         $isAllowed = true;

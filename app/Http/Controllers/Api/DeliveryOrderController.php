@@ -11,7 +11,7 @@ class DeliveryOrderController extends Controller
     public function index(Request $request)
     {
         $user = $request->user();
-        
+
         $dos = DB::table('delivery_orders')
             ->join('sales_orders', 'delivery_orders.sales_order_id', '=', 'sales_orders.id')
             ->leftJoin('products', 'sales_orders.product_id', '=', 'products.id')
@@ -123,7 +123,9 @@ class DeliveryOrderController extends Controller
                 'delivery_orders.*',
                 'sales_orders.so_number',
                 'sales_orders.type as so_type',
+                'sales_orders.notes as so_notes',
                 'products.name as product_name',
+                'products.sn_code as product_code',
                 'products.id as product_id',
                 'requesters.name as requester_name',
                 'users.name as customer_name',
@@ -147,10 +149,12 @@ class DeliveryOrderController extends Controller
             'sales_order' => [
                 'so_number' => $do->so_number,
                 'so_type' => $do->so_type,
+                'so_notes' => $do->so_notes,
                 'requester_name' => $do->requester_name,
                 'customer_name' => $do->customer_name,
                 'requester_address' => $do->requester_address,
-                'product_name' => $do->product_name
+                'product_name' => $do->product_name,
+                'product_code' => $do->product_code
             ]
         ]);
     }
@@ -167,7 +171,9 @@ class DeliveryOrderController extends Controller
                 'delivery_orders.*',
                 'sales_orders.so_number',
                 'sales_orders.type as so_type',
+                'sales_orders.notes as so_notes',
                 'products.name as product_name',
+                'products.sn_code as product_code',
                 'products.id as product_id',
                 'requesters.name as requester_name',
                 'users.name as customer_name',
@@ -186,6 +192,7 @@ class DeliveryOrderController extends Controller
         // Gabungkan items
         $items = $dos->map(function ($do) {
             return [
+                'kode' => $do->product_code,
                 'nama' => $do->product_name,
                 'ket' => $do->so_type,
                 'qty' => $do->qty_ready,
@@ -206,7 +213,7 @@ class DeliveryOrderController extends Controller
             'requester_address' => $firstDo->requester_address,
             'items' => $items,
             'pesan' => 'PEMBAYARAN DIANGGAP SAH APABILA DANA SUDAH MASUK DI REKENING PT. MAJESTY ENERBION NUSANTARA',
-            'memo' => '-'
+            'memo' => $firstDo->so_notes ?? '-'
         ]);
     }
 
@@ -252,7 +259,7 @@ class DeliveryOrderController extends Controller
                 $so = DB::table('sales_orders')->where('id', $do->sales_order_id)->first();
                 if ($so) {
                     $product = \App\Models\Product::find($so->product_id);
-                    
+
                     $qtyToProcess = $do->qty_ready;
                     $itemsToMove = \App\Models\InventoryItem::where('reserved_for_do_id', $do->id)
                         ->where('status', 'RESERVED')
@@ -421,10 +428,10 @@ class DeliveryOrderController extends Controller
             'so_number'        => 'required|string',
             'target_do_number' => 'nullable|string', // NEW: Handle grouped by DO Number
             'target_status'    => 'nullable|string',
-            'do_id'            => 'nullable|integer', 
+            'do_id'            => 'nullable|integer',
             'step'             => 'required|in:deliver,arrive,reject,validate-do',
             'notes'            => 'nullable|string',
-            'serial_numbers'   => 'nullable|array', 
+            'serial_numbers'   => 'nullable|array',
         ]);
 
         $so_number = $request->so_number;
@@ -440,7 +447,7 @@ class DeliveryOrderController extends Controller
 
         $soIds = $salesOrders->pluck('id');
         $query = DB::table('delivery_orders')->whereIn('sales_order_id', $soIds);
-        
+
         if ($doId) {
             $query->where('id', $doId);
         }
@@ -450,7 +457,7 @@ class DeliveryOrderController extends Controller
         if ($targetStatus) {
             $query->where('status', $targetStatus);
         }
-        
+
         $doIdsParam = $request->input('do_ids', []);
 
         if (!empty($doIdsParam) && $step === 'validate-do') {
@@ -462,7 +469,7 @@ class DeliveryOrderController extends Controller
         } else {
             $dos = $query->get();
         }
-        
+
         if ($dos->isEmpty()) {
             return response()->json(['message' => 'DO tidak ditemukan.'], 404);
         }
@@ -515,6 +522,8 @@ class DeliveryOrderController extends Controller
                             'status' => $newStatus,
                             'updated_at' => now(),
                         ]);
+
+                        \App\Http\Controllers\Api\SalesOrderController::syncStatus($do->sales_order_id);
 
                         \App\Models\AuditLog::record(
                             'updated',
@@ -570,7 +579,7 @@ class DeliveryOrderController extends Controller
                                  $itemsToMove = \App\Models\InventoryItem::where('reserved_for_do_id', $do->id)
                                      ->where('status', 'RESERVED')
                                      ->get();
-                                 
+
                                  // FALLBACK: For legacy DOs created before the reservation system
                                  if ($itemsToMove->isEmpty() && $qtyToProcess > 0) {
                                      $itemsToMove = \App\Models\InventoryItem::where('product_id', $so->product_id)
@@ -579,7 +588,7 @@ class DeliveryOrderController extends Controller
                                          ->take($qtyToProcess)
                                          ->get();
                                  }
-                                 
+
                                  $actualQty = $itemsToMove->count();
                                  $shortage = $qtyToProcess - $actualQty;
 
@@ -649,7 +658,7 @@ class DeliveryOrderController extends Controller
                 'notes'         => 'nullable|string',
                 'invoice_number'=> 'nullable|string|max:100',
             ]);
-            
+
             $path = null;
             if ($request->hasFile('proof_arrived')) {
                 $path = $request->file('proof_arrived')->store('arrived-proofs', 'public');
@@ -684,7 +693,7 @@ class DeliveryOrderController extends Controller
                                  $itemsToMove = \App\Models\InventoryItem::where('reserved_for_do_id', $do->id)
                                      ->where('status', 'RESERVED')
                                      ->get();
-                                 
+
                                  // FALLBACK: For legacy DOs created before the reservation system
                                  if ($itemsToMove->isEmpty() && $qtyToProcess > 0) {
                                      $itemsToMove = \App\Models\InventoryItem::where('product_id', $so->product_id)
@@ -693,7 +702,7 @@ class DeliveryOrderController extends Controller
                                          ->take($qtyToProcess)
                                          ->get();
                                  }
-                                 
+
                                  $actualQty = $itemsToMove->count();
                                  $shortage = $qtyToProcess - $actualQty;
 
@@ -807,15 +816,14 @@ class DeliveryOrderController extends Controller
                     }
 
                     // RELEASE RESERVED STOCK
-                    DB::table('inventory_items')->where('reserved_for_do_id', $do->id)->update([
-                        'status' => 'AVAILABLE',
-                        'reserved_for_do_id' => null
-                    ]);
-
-                    DB::table('sales_orders')->where('id', $do->sales_order_id)->update([
-                        'fulfilled_qty' => DB::raw("fulfilled_qty - {$do->qty_ready}"),
-                        'hold_qty' => DB::raw("hold_qty + {$do->qty_ready}"),
-                    ]);
+                    DB::table('inventory_items')
+                        ->where('reserved_for_do_id', $do->id)
+                        ->where('status', 'RESERVED')
+                        ->update([
+                            'status' => 'AVAILABLE',
+                            'reserved_for_do_id' => null,
+                            'updated_at' => now(),
+                        ]);
 
                     \App\Http\Controllers\Api\SalesOrderController::syncStatus($do->sales_order_id);
 
@@ -869,29 +877,29 @@ class DeliveryOrderController extends Controller
         // Fulfill HOLD DO and RESERVE STOCK
         DB::transaction(function() use ($do, $so, $id, $canFulfill) {
             $baseDoNumber = preg_replace('/-BO.*$/i', '', $do->do_number);
-            
+
             $isPartial = $canFulfill < $do->qty_hold;
-            
+
             if ($isPartial) {
                 // Find all existing BO letters to determine next letter
                 $existing = DB::table('delivery_orders')
                     ->where('sales_order_id', $do->sales_order_id)
                     ->where('do_number', 'LIKE', $baseDoNumber . '-BO-%')
                     ->pluck('do_number');
-                    
+
                 $maxLetter = '';
                 foreach ($existing as $exNum) {
                     if (preg_match('/-BO-([A-Z])$/i', $exNum, $matches)) {
                         if ($matches[1] > $maxLetter) $maxLetter = $matches[1];
                     }
                 }
-                
+
                 $nextLetterA = $maxLetter ? chr(ord($maxLetter) + 1) : 'A';
                 $nextLetterB = chr(ord($nextLetterA) + 1);
-                
+
                 $newDoNumber = $baseDoNumber . '-BO-' . $nextLetterA;
                 $remainingDoNumber = $baseDoNumber . '-BO-' . $nextLetterB;
-                
+
                 // 1. Create a NEW DO for the part that is READY
                 $newDoId = DB::table('delivery_orders')->insertGetId([
                     'do_number' => $newDoNumber,
@@ -899,11 +907,11 @@ class DeliveryOrderController extends Controller
                     'customer_id' => $do->customer_id,
                     'qty_ready' => $canFulfill,
                     'qty_hold' => 0,
-                    'status' => 'WAITING_APPROVAL', 
+                    'status' => 'WAITING_APPROVAL',
                     'created_at' => now(),
                     'updated_at' => now(),
                 ]);
-                
+
                 // 2. Update the original HOLD DO (Subtract allocated amount and rename)
                 DB::table('delivery_orders')->where('id', $id)->update([
                     'do_number' => $remainingDoNumber,
@@ -995,6 +1003,8 @@ class DeliveryOrderController extends Controller
                 'updated_at' => now(),
             ]);
 
+            \App\Http\Controllers\Api\SalesOrderController::syncStatus($do->sales_order_id);
+
             \App\Models\AuditLog::record(
                 'updated',
                 'Delivery Orders',
@@ -1034,13 +1044,13 @@ class DeliveryOrderController extends Controller
                 ->where('product_id', $item->product_id)
                 ->where('status', 'AVAILABLE')
                 ->count();
-            
+
             // FIFO check: How many DOs can we fulfill with current stock?
             $dosQuery = DB::table('delivery_orders')
                 ->join('sales_orders', 'delivery_orders.sales_order_id', '=', 'sales_orders.id')
                 ->where('delivery_orders.status', 'HOLD')
                 ->where('sales_orders.product_id', $item->product_id);
-            
+
             if ($customerId) {
                 $dosQuery->where('delivery_orders.customer_id', $customerId);
             }
@@ -1052,7 +1062,7 @@ class DeliveryOrderController extends Controller
             $canFulfill = 0;
             $tempStock = $available;
             $readyDoIds = [];
-            
+
             foreach ($dos as $do) {
                 if ($tempStock >= $do->qty_hold) {
                     $canFulfill += $do->qty_hold;
@@ -1092,7 +1102,7 @@ class DeliveryOrderController extends Controller
                     ->where('product_id', $pid)
                     ->where('status', 'AVAILABLE')
                     ->count();
-                
+
                 $dos = DB::table('delivery_orders')
                     ->join('sales_orders', 'delivery_orders.sales_order_id', '=', 'sales_orders.id')
                     ->where('delivery_orders.status', 'HOLD')
@@ -1114,7 +1124,7 @@ class DeliveryOrderController extends Controller
                         'customer_id' => $do->customer_id,
                         'qty_ready' => $canFulfill,
                         'qty_hold' => 0,
-                        'status' => 'WAITING_APPROVAL', 
+                        'status' => 'WAITING_APPROVAL',
                         'created_at' => now(),
                         'updated_at' => now(),
                     ]);
@@ -1352,7 +1362,7 @@ class DeliveryOrderController extends Controller
                         $usedLetters[] = $matches[1];
                     }
                 }
-                
+
                 $nextLetter = 'A';
                 foreach ($letters as $letter) {
                     if (!in_array($letter, $usedLetters)) {
@@ -1387,7 +1397,7 @@ class DeliveryOrderController extends Controller
     {
         // 1. If it's a backorder (ends with -BO), always try appending -A, -B, -C etc.
         $letters = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z'];
-        
+
         if (str_ends_with($doNumber, '-BO')) {
             foreach ($letters as $letter) {
                 $candidate = $doNumber . '-' . $letter;

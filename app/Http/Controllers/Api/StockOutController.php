@@ -15,17 +15,17 @@ class StockOutController extends Controller
     public function index(Request $request)
     {
         $query = StockOut::with(['product', 'buyer', 'creator']);
-        
+
         if ($request->has('product_id')) {
             $query->where('product_id', $request->product_id);
         }
-        
+
         if ($request->has('type')) {
             $query->where('type', $request->type);
         }
 
-        $paginator = $query->latest()->paginate($request->get('per_page', 30));
-        
+        $paginator = $query->latest()->paginate($request->get('per_page', 10000));
+
         // Check for SN completion for each stock out
         $paginator->getCollection()->transform(function($so) {
 
@@ -43,7 +43,7 @@ class StockOutController extends Controller
                         ]);
                 }
             }
-            
+
             $totalCount = (clone $itemsQuery)->count();
             $completedCount = (clone $itemsQuery)->where(function($q) {
                 $q->whereNotNull('serial_number')
@@ -52,10 +52,18 @@ class StockOutController extends Controller
                   ->whereRaw('LOWER(serial_number) NOT LIKE ?', ['%dummy%']);
             })->count();
 
+            // Mark whether any linked unit was returned, so the UI can show a badge
+            // without changing the Stock Out's completeness/history.
+            $returnedCount = \App\Models\InventoryItem::where('stock_out_id', $so->id)
+                ->where('is_returned', true)
+                ->count();
+
             $so->sn_total_count = $totalCount;
             $so->sn_completed_count = $completedCount;
             $so->is_sn_completed = ($totalCount > 0 && $totalCount === $completedCount);
-            
+            $so->returned_count = $returnedCount;
+            $so->has_returned = $returnedCount > 0;
+
             return $so;
         });
 
@@ -71,9 +79,9 @@ class StockOutController extends Controller
     public function getItems($id)
     {
         $stockOut = StockOut::findOrFail($id);
-        
+
         $items = InventoryItem::where('stock_out_id', $stockOut->id)->get();
-        
+
         if ($items->isEmpty()) {
             if ($stockOut->invoice_number_external) {
                 $items = InventoryItem::where('product_id', $stockOut->product_id)
@@ -89,7 +97,12 @@ class StockOutController extends Controller
                     ->get();
             }
         }
-            
+
+        // Attach return badge info per item for the detail view
+        $items->each(function ($it) {
+            $it->is_returned = (bool) $it->is_returned;
+        });
+
         return response()->json($items);
     }
 

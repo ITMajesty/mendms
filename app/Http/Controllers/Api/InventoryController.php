@@ -19,8 +19,10 @@ class InventoryController extends Controller
     public function summary(Request $request)
     {
         // Automatically clean up old data where AVAILABLE or RESERVED items have non-empty invoice/serial numbers
+        // Exclude returned units (is_returned) so their serial numbers are retained for Stock Out history.
         DB::table('inventory_items')
             ->whereIn('status', ['AVAILABLE', 'RESERVED'])
+            ->where('is_returned', false)
             ->where(function($q) {
                 $q->where('invoice_number', '!=', '-')
                   ->orWhere('serial_number', '!=', '-');
@@ -46,19 +48,18 @@ class InventoryController extends Controller
         // Brand filtering for customers
         $user = $request->user();
         if ($user->role === 'customer') {
+            // Discontinued products are hidden from customers entirely
+            $query->where('status', '!=', \App\Models\Product::STATUS_DISCONTINUED);
+
             $profile = $user->customerProfile;
-            $allowedBrands = [];
-            if ($profile) {
-                if ($profile->brand_enerbion) $allowedBrands[] = 'Enerbion';
-                if ($profile->brand_xinergy) $allowedBrands[] = 'Xinergy';
-            }
-            
+            $allowedBrands = $profile ? $profile->brands()->pluck('brands.name')->all() : [];
+
             if (!empty($allowedBrands)) {
                 $query->where(function($q) use ($allowedBrands) {
                     $q->whereIn('brand', $allowedBrands)
                       ->orWhereIn('brand', array_map('strtoupper', $allowedBrands))
                       ->orWhereIn('brand', array_map('strtolower', $allowedBrands));
-                    
+
                     foreach ($allowedBrands as $brand) {
                         $q->orWhere('name', 'ilike', $brand . '%');
                     }
@@ -94,12 +95,12 @@ class InventoryController extends Controller
 
             $inferredBrand = $product->brand;
             if (empty($inferredBrand)) {
-                if (stripos($product->name, 'ENERBION') !== false) {
-                    $inferredBrand = 'Enerbion';
-                } elseif (stripos($product->name, 'XINERGY') !== false) {
-                    $inferredBrand = 'Xinergy';
-                } else {
-                    $inferredBrand = 'Lainnya';
+                $inferredBrand = 'Lainnya';
+                foreach (\App\Models\Brand::orderBy('name')->get() as $brand) {
+                    if (stripos($product->name, $brand->name) !== false) {
+                        $inferredBrand = $brand->name;
+                        break;
+                    }
                 }
             }
 
@@ -109,6 +110,7 @@ class InventoryController extends Controller
                 'name'                => $product->name,
                 'category'            => $product->category,
                 'brand'               => $inferredBrand,
+                'status'              => $product->status ?? 'ACTIVE',
                 'warranty_months'     => $product->warranty_months,
                 'available'           => $available,
                 'is_zero_stock'       => $available === 0,
@@ -130,6 +132,50 @@ class InventoryController extends Controller
         return response()->json(['data' => $data]);
     }
 
+    /**
+     * List AVAILABLE units across products — used by claim replacement
+     * to allow cross-product swaps (e.g. discontinued models).
+     */
+    public function availableUnits(Request $request)
+    {
+        $user = Auth::user();
+        if ($user->role === 'customer') {
+            return response()->json(['message' => 'Anda tidak memiliki akses.'], 403);
+        }
+
+        $query = InventoryItem::where('status', 'AVAILABLE')
+            ->with('product:id,name,sn_code,brand,status')
+            ->latest();
+
+        if ($request->filled('product_id')) {
+            $query->where('product_id', (int) $request->input('product_id'));
+        }
+
+        $search = trim((string) $request->input('search', ''));
+        if ($search !== '') {
+            $query->where(function ($q) use ($search) {
+                $q->where('serial_number', 'ilike', '%' . $search . '%')
+                  ->orWhereHas('product', function ($pq) use ($search) {
+                      $pq->where('name', 'ilike', '%' . $search . '%')
+                         ->orWhere('sn_code', 'ilike', '%' . $search . '%');
+                  });
+            });
+        }
+
+        $items = $query->limit(200)->get()->map(fn (InventoryItem $item) => [
+            'id'             => $item->id,
+            'serial_number'  => $item->serial_number ?: '-',
+            'invoice_number' => $item->invoice_number ?: '-',
+            'product_id'     => $item->product_id,
+            'product_name'   => $item->product?->name,
+            'product_code'   => $item->product?->sn_code,
+            'product_brand'  => $item->product?->brand,
+            'product_status' => $item->product?->status ?? 'ACTIVE',
+        ]);
+
+        return response()->json(['data' => $items]);
+    }
+
 
     /**
      * Detail inventory for a product — all individual items with invoice/warranty info.
@@ -143,7 +189,7 @@ class InventoryController extends Controller
 
         $product = Product::findOrFail($productId);
         $isCustomer = strtolower($user->role) === 'customer';
-        
+
         $itemsQuery = InventoryItem::where('product_id', $productId)
             ->with(['buyer', 'replacementFor', 'replacedBy', 'stockIn', 'claims']);
 
@@ -160,7 +206,7 @@ class InventoryController extends Controller
                 $outgoingClaim = $item->claims()->latest()->first();
                 // Find any claim where this item was the replacement item
                 $incomingClaim = \App\Models\Claim::where('replacement_item_id', $item->id)->latest()->first();
-                
+
                 $claimDetails = null;
                 if ($outgoingClaim) {
                     $claimDetails = [
@@ -255,7 +301,7 @@ class InventoryController extends Controller
                         'proof_delivery_path' => $do->proof_delivery_path ? url('storage/' . $do->proof_delivery_path) : null,
                         'proof_arrived_path' => $do->proof_arrived_path ? url('storage/' . $do->proof_arrived_path) : null,
                     ];
-                    
+
                     // Sales Order is linked to Delivery Order
                     $so = DB::table('sales_orders')->where('id', $do->sales_order_id)->first();
                     if ($so) {
@@ -276,7 +322,7 @@ class InventoryController extends Controller
                 'buyer' => $item->buyer ? [
                     'name' => $item->buyer->name,
                     'email' => $item->buyer->email,
-                    'area' => env('APP_ENV') != 'dummy' ? null : null, 
+                    'area' => env('APP_ENV') != 'dummy' ? null : null,
                 ] : null,
                 'product' => [
                     'name' => $item->product?->name,
@@ -309,7 +355,7 @@ class InventoryController extends Controller
     public function myInventory(Request $request)
     {
         $user = $request->user();
-        
+
         $statuses = ['SOLD'];
         if ($request->has('status')) {
             $statuses = array_filter(explode(',', $request->input('status')));
@@ -370,7 +416,7 @@ class InventoryController extends Controller
         }
 
         $query->latest();
-            
+
         if ($request->has('search')) {
             $search = (string) str($request->input('search', ''))->limit(100)->trim();
             if ($search !== '') {
@@ -400,7 +446,7 @@ class InventoryController extends Controller
             $outgoingClaim = $item->claims()->latest()->first();
             // Find any claim where this item was the replacement item
             $incomingClaim = \App\Models\Claim::where('replacement_item_id', $item->id)->latest()->first();
-            
+
             $claimDetails = null;
             if ($outgoingClaim) {
                 $claimDetails = [
@@ -465,12 +511,12 @@ class InventoryController extends Controller
         ]);
 
         $item = InventoryItem::findOrFail($id);
-        
+
         // Optional: Check if SN already exists and is not this item
         $exists = InventoryItem::where('serial_number', $request->serial_number)
             ->where('id', '!=', $id)
             ->exists();
-            
+
         if ($exists) {
             return response()->json(['message' => 'Serial Number sudah terpakai pada item lain.'], 422);
         }
@@ -562,16 +608,16 @@ class InventoryController extends Controller
             $cleanA = preg_replace_callback('/\d+/', function($m) {
                 return str_pad($m[0], 10, '0', STR_PAD_LEFT);
             }, $a->invoice_number);
-            
+
             $cleanB = preg_replace_callback('/\d+/', function($m) {
                 return str_pad($m[0], 10, '0', STR_PAD_LEFT);
             }, $b->invoice_number);
-            
+
             $cmp = strcmp($cleanA, $cleanB);
             if ($cmp !== 0) {
                 return $cmp;
             }
-            
+
             return $a->id <=> $b->id;
         })->values();
 
@@ -640,7 +686,7 @@ class InventoryController extends Controller
 
         $doNumber = '—';
         $deliveryDate = '—';
-        
+
         if ($item->stockOut) {
             $doNumber = $item->stockOut->do_number ?: '—';
             $do = DB::table('delivery_orders')->where('do_number', $doNumber)->first();
@@ -688,7 +734,7 @@ class InventoryController extends Controller
         } elseif ($user->role !== 'DDM' && !$user->isGod()) {
              $query->whereHas('inventoryItems', function($q) {
                  $q->where('status', 'SOLD');
-                 
+
                  // Exclude items that are already in an active return process
                  $returnedSns = \App\Models\ReturnOrder::where('status', '!=', 'REJECTED')
                      ->whereNotNull('serial_numbers')
@@ -725,7 +771,9 @@ class InventoryController extends Controller
              });
         }
 
-        $customers = $query->withCount(['inventoryItems as battery_count' => function ($q) {
+        $customers = $query->
+        with('customerProfile')
+        ->withCount(['inventoryItems as battery_count' => function ($q) {
             $q->where('status', 'SOLD');
 
             // Exclude items that are already in an active return process

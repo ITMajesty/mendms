@@ -6,11 +6,18 @@ use Illuminate\Database\Eloquent\Model;
 
 class Product extends Model
 {
+    public const STATUS_ACTIVE = 'ACTIVE';
+    public const STATUS_DISCONTINUED = 'DISCONTINUED';
+
     protected $fillable = [
         'name',
         'sn_code',
         'category',
         'brand',
+        'status',
+        'discontinued_at',
+        'discontinued_by',
+        'discontinued_reason',
         'warranty_months',
         'min_stock',
         'target_monthly',
@@ -25,7 +32,15 @@ class Product extends Model
             'min_stock' => 'integer',
             'target_monthly' => 'integer',
             'het' => 'float',
+            'discontinued_at' => 'datetime',
         ];
+    }
+
+    // ─── Status Helpers ──────────────────────────────────────────────
+
+    public function isDiscontinued(): bool
+    {
+        return $this->status === self::STATUS_DISCONTINUED;
     }
 
     // ─── Relationships ───────────────────────────────────────────────
@@ -48,6 +63,11 @@ class Product extends Model
     public function claims()
     {
         return $this->hasMany(Claim::class);
+    }
+
+    public function discontinuedBy()
+    {
+        return $this->belongsTo(User::class, 'discontinued_by');
     }
 
     // ─── Stock Helpers ───────────────────────────────────────────────

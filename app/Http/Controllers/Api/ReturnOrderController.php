@@ -265,7 +265,8 @@ class ReturnOrderController extends Controller
                     'notes'         => 'Barang retur dari ' . ($returnOrder->distributor?->name ?? '—') . ' | Return: ' . $returnOrder->return_number,
                 ]);
 
-                // Find existing sold InventoryItem records matching the return
+                // Find existing sold InventoryItem records matching the return.
+                // Exclude previously returned units so they are not re-processed.
                 $serialNumbers = $returnOrder->serial_numbers ? json_decode($returnOrder->serial_numbers, true) : [];
                 if (!is_array($serialNumbers)) {
                     $serialNumbers = [];
@@ -278,6 +279,7 @@ class ReturnOrderController extends Controller
                         ->where('buyer_id', $returnOrder->distributor_id)
                         ->whereIn('serial_number', $serialNumbers)
                         ->where('status', 'SOLD')
+                        ->where('is_returned', false)
                         ->get();
                 }
 
@@ -287,6 +289,7 @@ class ReturnOrderController extends Controller
                     $additionalItems = InventoryItem::where('product_id', $returnOrder->product_id)
                         ->where('buyer_id', $returnOrder->distributor_id)
                         ->where('status', 'SOLD')
+                        ->where('is_returned', false)
                         ->whereNotIn('id', $foundItems->pluck('id'))
                         ->latest()
                         ->limit($neededQty)
@@ -311,6 +314,7 @@ class ReturnOrderController extends Controller
                         'serial_number' => $serialNumbers[$i] ?? '-',
                         'status'        => 'PENDING_STOCK_IN',
                         'stock_in_id'   => $stockIn->id,
+                        'is_returned'   => true,
                         'notes'         => 'Placeholder created for missing return inventory item',
                     ]);
                 }
@@ -384,19 +388,20 @@ class ReturnOrderController extends Controller
 
         DB::transaction(function () use ($request, $returnOrder) {
             if ($request->action === 'approve') {
-                // Update InventoryItems status to AVAILABLE and reset to virgin stock
+                // Update InventoryItems status to AVAILABLE and reset to virgin stock.
+                // Keep serial_number (it belongs to the battery) and keep stock_out_id
+                // so the originating Stock Out stays "complete". Mark unit as returned.
                 InventoryItem::where('stock_in_id', $returnOrder->stock_in_id)
                     ->where('status', 'PENDING_STOCK_IN')
                     ->update([
                         'status' => 'AVAILABLE',
-                        'serial_number' => '-',
                         'invoice_number' => '-',
                         'buyer_id' => null,
                         'sold_at' => null,
                         'warranty_start_date' => null,
                         'warranty_end_date' => null,
-                        'stock_out_id' => null,
                         'reserved_for_do_id' => null,
+                        'is_returned' => true,
                         'updated_at' => now(),
                     ]);
 

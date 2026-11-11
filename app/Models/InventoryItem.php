@@ -21,6 +21,7 @@ class InventoryItem extends Model
         'stock_out_id',
         'scrap_settlement_id',
         'reserved_for_do_id',
+        'is_returned',
         'notes',
     ];
 
@@ -41,7 +42,12 @@ class InventoryItem extends Model
                     ->orWhere('inventory_item_id', $item->id)
                     ->first();
                 if ($claim) {
-                    $stockOut = \App\Models\StockOut::where('product_id', $claim->product_id)
+                    $replacementItem = \App\Models\InventoryItem::find($claim->replacement_item_id);
+                    $productIds = array_values(array_unique(array_filter([
+                        $claim->product_id,
+                        $replacementItem?->product_id,
+                    ])));
+                    $stockOut = \App\Models\StockOut::whereIn('product_id', $productIds)
                         ->where('type', 'CLAIM')
                         ->where('notes', 'LIKE', 'CLAIM: ' . $claim->claim_number . ' | %')
                         ->first();

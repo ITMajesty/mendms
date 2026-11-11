@@ -26,6 +26,7 @@ class MarketAnalyticsMenuSeeder extends Seeder
         $users = User::whereIn('role', $roles)->get();
 
         foreach ($users as $user) {
+            $isDrm = $user->role === 'DRM';
             UserMenuPermission::updateOrCreate(
                 [
                     'user_id' => $user->id,
@@ -33,9 +34,9 @@ class MarketAnalyticsMenuSeeder extends Seeder
                 ],
                 [
                     'can_read'   => true,
-                    'can_create' => true,
-                    'can_update' => true,
-                    'can_delete' => true,
+                    'can_create' => !$isDrm,
+                    'can_update' => !$isDrm,
+                    'can_delete' => !$isDrm,
                 ]
             );
         }

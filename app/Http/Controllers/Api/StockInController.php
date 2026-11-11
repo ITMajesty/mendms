@@ -19,22 +19,58 @@ class StockInController extends Controller
             $query->where('product_id', $request->product_id);
         }
 
-        return response()->json($query->latest()->get());
+        $stockIns = $query->latest()->get();
+
+        // Safety metadata for delete/edit UI (free units, usage traces, return origin)
+        $allItems = \App\Models\InventoryItem::whereIn('stock_in_id', $stockIns->pluck('id'))
+            ->select('id', 'stock_in_id', 'status')
+            ->get();
+        $itemsByStockIn = $allItems->groupBy('stock_in_id');
+
+        $usedItemIds = collect();
+        if ($allItems->isNotEmpty()) {
+            $ids = $allItems->pluck('id');
+            $usedItemIds = $usedItemIds
+                ->merge(\App\Models\Claim::whereIn('inventory_item_id', $ids)->pluck('inventory_item_id'))
+                ->merge(\App\Models\Claim::whereIn('replacement_item_id', $ids)->pluck('replacement_item_id'))
+                ->merge(\App\Models\InventoryItem::whereIn('replacement_for_item_id', $ids)->pluck('replacement_for_item_id'))
+                ->merge(DB::table('delivery_order_items')->whereIn('inventory_item_id', $ids)->pluck('inventory_item_id'))
+                ->merge(DB::table('stock_out_items')->whereIn('inventory_item_id', $ids)->pluck('inventory_item_id'))
+                ->merge(DB::table('claim_replacements')->where(function ($q) use ($ids) {
+                    $q->whereIn('old_inventory_item_id', $ids)->orWhereIn('new_inventory_item_id', $ids);
+                })->get()->flatMap(fn ($r) => [$r->old_inventory_item_id, $r->new_inventory_item_id]))
+                ->unique()
+                ->filter();
+        }
+
+        $returnNumbers = \App\Models\ReturnOrder::whereIn('stock_in_id', $stockIns->pluck('id'))
+            ->pluck('return_number', 'stock_in_id');
+
+        foreach ($stockIns as $si) {
+            $items = $itemsByStockIn->get($si->id, collect());
+            $si->total_units = $items->count();
+            $si->available_units = $items->where('status', 'AVAILABLE')->count();
+            $si->has_usage = $items->pluck('id')->intersect($usedItemIds)->isNotEmpty();
+            $si->return_order_number = $returnNumbers[$si->id] ?? null;
+        }
+
+        return response()->json($stockIns);
     }
 
     public function store(Request $request)
     {
         $request->validate([
-            'product_id'     => 'required_without_all:po_id,bulk_po_number|exists:products,id',
+            'product_id'     => 'required_without_all:po_id,bulk_po_number,items|exists:products,id',
             'po_id'          => 'nullable|exists:purchase_orders,id',
             'bulk_po_number' => 'nullable|string|max:100',
-            'qty'            => 'required_without:bulk_po_number|integer|min:1',
+            'qty'            => 'required_without_all:bulk_po_number,items|integer|min:1',
             'source'         => 'required|string|max:255',
             'received_date'  => 'required|date',
             'po_number'      => 'nullable|string|max:100',
             'document'       => 'nullable|file|mimes:pdf,jpg,jpeg,png|max:2048',
             'photo'          => 'nullable|image|max:2048',
             'notes'          => 'nullable|string',
+            'items'          => 'nullable|string',
         ]);
 
         $documentPath = $request->hasFile('document') ? $request->file('document')->store('stock-in-docs', 'public') : null;
@@ -98,6 +134,72 @@ class StockInController extends Controller
             });
 
             return response()->json(['message' => count($poItems) . ' item dari PO ' . $request->bulk_po_number . ' berhasil diimport.'], 201);
+        }
+        // --- Multi Product Repeater Logic ---
+        if ($request->items) {
+
+            $items = json_decode($request->items, true);
+
+            if (!is_array($items) || empty($items)) {
+                return response()->json([
+                    'message' => 'Data produk kosong.'
+                ], 400);
+            }
+
+
+            DB::transaction(function () use ($request, $items, $documentPath, $photoPath) {
+
+                foreach ($items as $item) {
+
+                    $product = Product::findOrFail($item['product_id']);
+                    $qty = (int) $item['qty'];
+
+
+                    $stockIn = StockIn::create([
+                        'product_id'    => $product->id,
+                        'qty'           => $qty,
+                        'source'        => $request->source,
+                        'po_number'     => $request->po_number,
+                        'received_date' => $request->received_date,
+                        'document_path' => $documentPath,
+                        'photo'         => $photoPath,
+                        'created_by'    => $request->user()->id,
+                        'notes'         => $request->notes,
+                    ]);
+
+
+                    for ($i = 0; $i < $qty; $i++) {
+
+                        InventoryItem::create([
+                            'product_id'     => $product->id,
+                            'invoice_number' => '-',
+                            'serial_number'  => '-',
+                            'status'         => 'AVAILABLE',
+                            'stock_in_id'    => $stockIn->id,
+                        ]);
+
+                    }
+
+
+                    \App\Models\AuditLog::record(
+                        'created',
+                        'Stock In',
+                        "Stock In Multi: {$qty} Unit {$product->name} dari {$request->source}",
+                        [],
+                        $stockIn->toArray(),
+                        $stockIn->id
+                    );
+
+
+                    $this->autoAllocateHoldDOs($product->id);
+                }
+
+            });
+
+
+            return response()->json([
+                'message' => count($items) . ' produk berhasil ditambahkan ke inventory.'
+            ], 201);
         }
 
         // --- Original Single Item Logic ---
@@ -174,7 +276,52 @@ class StockInController extends Controller
             'edit_reason'   => 'required|string|max:255',
         ]);
 
-        $stockIn->update($validated);
+        // Qty sync plan: keep inventory_items consistent with the new qty.
+        // Reduce -> cut newest AVAILABLE units. Increase -> create new AVAILABLE units.
+        $unitsToAdd = 0;
+        $unitsToCut = collect();
+        if (array_key_exists('qty', $validated)) {
+            $newQty      = (int) $validated['qty'];
+            $linkedCount = $stockIn->inventoryItems()->count();
+
+            if ($newQty > $linkedCount) {
+                $unitsToAdd = $newQty - $linkedCount;
+            } elseif ($newQty < $linkedCount) {
+                $excess = $linkedCount - $newQty;
+
+                $unitsToCut = $stockIn->inventoryItems()
+                    ->where('status', 'AVAILABLE')
+                    ->orderByDesc('id')
+                    ->limit($excess)
+                    ->get();
+
+                if ($unitsToCut->count() < $excess) {
+                    return response()->json([
+                        'message' => "Qty tidak dapat dikurangi menjadi {$newQty}. Perlu memotong {$excess} unit, tetapi hanya " . $unitsToCut->count() . " unit yang masih AVAILABLE (sisanya SOLD/HOLD/terpakai).",
+                    ], 422);
+                }
+            }
+        }
+
+        DB::transaction(function () use ($stockIn, $validated, $unitsToAdd, $unitsToCut) {
+            $stockIn->update($validated);
+
+            if ($unitsToAdd > 0) {
+                for ($i = 0; $i < $unitsToAdd; $i++) {
+                    InventoryItem::create([
+                        'product_id'     => $stockIn->product_id,
+                        'invoice_number' => '-',
+                        'serial_number'  => '-',
+                        'status'         => 'AVAILABLE',
+                        'stock_in_id'    => $stockIn->id,
+                    ]);
+                }
+            }
+
+            if ($unitsToCut->isNotEmpty()) {
+                InventoryItem::whereIn('id', $unitsToCut->pluck('id'))->delete();
+            }
+        });
 
         // Record Audit Log
         \App\Models\AuditLog::record(
@@ -187,6 +334,94 @@ class StockInController extends Controller
         );
 
         return response()->json($stockIn);
+    }
+
+    /**
+     * DELETE /stock-ins/{stockIn}
+     * Quick-fix deletion of a wrongly-entered Stock In.
+     * Only allowed when EVERY linked unit is still AVAILABLE and has no trace
+     * in claims, DOs, sales, replacements, or scrap. Hard-deletes the units
+     * and the record inside a transaction, leaving a full audit snapshot.
+     */
+    public function destroy(Request $request, StockIn $stockIn)
+    {
+        $user = $request->user();
+        if (!in_array(strtolower($user->role), ['superadmin', 'developer'])) {
+            return response()->json(['message' => 'Hanya Superadmin dan Developer yang dapat menghapus Stock In.'], 403);
+        }
+
+        $items   = $stockIn->inventoryItems;
+        $itemIds = $items->pluck('id');
+
+        // Guard 1: every unit must still be free
+        $busyUnits = $items->filter(fn ($i) => $i->status !== 'AVAILABLE');
+
+        // Guard 2: no referential traces anywhere
+        $traces = [];
+        if ($itemIds->isNotEmpty()) {
+            if (\App\Models\Claim::whereIn('inventory_item_id', $itemIds)->exists()) {
+                $traces[] = 'klaim (sebagai unit yang diklaim)';
+            }
+            if (\App\Models\Claim::whereIn('replacement_item_id', $itemIds)->exists()) {
+                $traces[] = 'klaim (sebagai unit pengganti)';
+            }
+            if (\App\Models\InventoryItem::whereIn('replacement_for_item_id', $itemIds)->exists()) {
+                $traces[] = 'penggantian unit lain';
+            }
+            if (DB::table('delivery_order_items')->whereIn('inventory_item_id', $itemIds)->exists()) {
+                $traces[] = 'Delivery Order';
+            }
+            if (DB::table('stock_out_items')->whereIn('inventory_item_id', $itemIds)->exists()) {
+                $traces[] = 'transaksi penjualan (Stock Out)';
+            }
+            if (DB::table('claim_replacements')->where(function ($q) use ($itemIds) {
+                $q->whereIn('old_inventory_item_id', $itemIds)->orWhereIn('new_inventory_item_id', $itemIds);
+            })->exists()) {
+                $traces[] = 'riwayat penggantian klaim';
+            }
+        }
+
+        if ($busyUnits->isNotEmpty() || !empty($traces)) {
+            $reasons = [];
+            if ($busyUnits->isNotEmpty()) {
+                $reasons[] = "{$busyUnits->count()} unit tidak lagi AVAILABLE (" . $busyUnits->groupBy('status')->keys()->implode(', ') . ')';
+            }
+            foreach ($traces as $t) {
+                $reasons[] = "tercatat di {$t}";
+            }
+
+            return response()->json([
+                'message' => 'Stock In tidak dapat dihapus karena sudah terpakai: ' . implode('; ', $reasons) . '.',
+            ], 422);
+        }
+
+        $returnOrderNumber = \App\Models\ReturnOrder::where('stock_in_id', $stockIn->id)->value('return_number');
+        $oldValues = array_merge($stockIn->toArray(), [
+            'product_name'        => $stockIn->product?->name,
+            'units_deleted'       => $items->count(),
+            'return_order_number' => $returnOrderNumber,
+        ]);
+
+        DB::transaction(function () use ($stockIn, $oldValues, $returnOrderNumber) {
+            \App\Models\InventoryItem::where('stock_in_id', $stockIn->id)->delete();
+            $stockIn->delete();
+
+            \App\Models\AuditLog::record(
+                'deleted',
+                'Stock In',
+                'Menghapus Stock In #' . $oldValues['id']
+                    . ($returnOrderNumber ? " (origin Return Order #{$returnOrderNumber})" : '')
+                    . ": {$oldValues['qty']} unit {$oldValues['product_name']} dari {$oldValues['source']}",
+                $oldValues,
+                [],
+                $oldValues['id']
+            );
+        });
+
+        return response()->json([
+            'message' => "Stock In #{$stockIn->id} beserta {$items->count()} unit inventory berhasil dihapus permanen."
+                . ($returnOrderNumber ? " Catatan: stock-in ini berasal dari Return Order #{$returnOrderNumber}; riwayat retur tetap ada, tetapi stoknya tidak lagi terlacak di sistem." : ''),
+        ]);
     }
 
     /**
@@ -228,8 +463,8 @@ class StockInController extends Controller
         }
 
         $results = [
-            'success' => [], 
-            'errors' => [], 
+            'success' => [],
+            'errors' => [],
             'created_products' => [],
             'total_units' => 0
         ];
@@ -259,7 +494,7 @@ class StockInController extends Controller
 
                 if (empty($productCode) || empty($productName)) {
                     // Skip jika header atau baris kosong
-                    if ($rowNum === 0) continue; 
+                    if ($rowNum === 0) continue;
                     $results['errors'][] = "Baris {$lineNum}: Nama atau Kode produk kosong.";
                     continue;
                 }
@@ -277,10 +512,11 @@ class StockInController extends Controller
                     }
 
                     $brand = 'Lainnya';
-                    if (stripos($productName, 'ENERBION') !== false) {
-                        $brand = 'Enerbion';
-                    } elseif (stripos($productName, 'XINERGY') !== false) {
-                        $brand = 'Xinergy';
+                    foreach (\App\Models\Brand::orderBy('name')->get() as $b) {
+                        if (stripos($productName, $b->name) !== false) {
+                            $brand = $b->name;
+                            break;
+                        }
                     }
 
                     $product = Product::create([
@@ -294,7 +530,7 @@ class StockInController extends Controller
                     ]);
                     $results['created_products'][] = $product->name;
                 }
-                
+
                 $affectedProductIds[$product->id] = true;
 
                 if ($qty <= 0) {
@@ -315,7 +551,7 @@ class StockInController extends Controller
                 // Generate Inventory Items
                 $prefix  = $product->getInvoicePrefix();
                 $nextNum = $product->getNextInvoiceNumber();
-                
+
                 // Tambahkan serial number (InventoryItem) secara BULK untuk kecepatan
                 $inventoryData = [];
                 for ($i = 0; $i < $qty; $i++) {
@@ -443,17 +679,17 @@ class StockInController extends Controller
                     $r = (string)$cell['r'];
                     preg_match('/([A-Z]+)/', $r, $matches);
                     $colName = $matches[1] ?? 'A';
-                    
+
                     $actualCol = 0;
                     for ($i = 0; $i < strlen($colName); $i++) {
                         $actualCol = $actualCol * 26 + (ord($colName[$i]) - ord('A') + 1);
                     }
-                    
+
                     while ($expectedCol < $actualCol) {
                         $rowData[] = '';
                         $expectedCol++;
                     }
-                    
+
                     $type  = (string) ($cell['t'] ?? '');
                     $value = (string) ($cell->v ?? '');
                     if ($type === 's') {
@@ -471,8 +707,8 @@ class StockInController extends Controller
                     $isFirst = false;
                     $firstColClean = strtolower(preg_replace('/[^A-Za-z0-9]/', '', $rowData[0] ?? ''));
                     if (preg_match('/^(name|nama|no|kode|part|produk|merek)/i', $firstColClean)) {
-                        $headers = array_map(function($h) { 
-                            return strtolower(preg_replace('/[^A-Za-z0-9]/', '', $h)); 
+                        $headers = array_map(function($h) {
+                            return strtolower(preg_replace('/[^A-Za-z0-9]/', '', $h));
                         }, $rowData);
                         continue;
                     }
@@ -493,11 +729,12 @@ class StockInController extends Controller
     }
     public function autoAllocateHoldDOs($productId)
     {
-        // Find ALL active DOs for this product that might need stock 
+        // Find ALL active DOs for this product that might need stock
         // (including legacy DELIVERING DOs that aren't reserved yet)
         $activeDOs = DB::table('delivery_orders')
             ->join('sales_orders', 'delivery_orders.sales_order_id', '=', 'sales_orders.id')
             ->where('sales_orders.product_id', $productId)
+            ->where('sales_orders.status', '!=', 'CANCELLED')
             ->whereIn('delivery_orders.status', ['HOLD', 'WAITING_APPROVAL', 'DRAFT', 'DELIVERING'])
             ->select('delivery_orders.*')
             ->orderBy('delivery_orders.created_at', 'asc') // FIFO
@@ -510,20 +747,22 @@ class StockInController extends Controller
                 ->count();
 
             // How many more do we need to reach qty_ready (for active) or qty_hold (for BO)?
-            $targetQty = ($do->status === 'HOLD') ? $do->qty_hold : ($do->qty_ready - $alreadyReserved);
-            
+            $targetQty = ($do->status === 'HOLD')
+                ? max(0, $do->qty_hold - $alreadyReserved)
+                : ($do->qty_ready - $alreadyReserved);
+
             if ($targetQty <= 0) continue;
 
             $availableItems = \App\Models\InventoryItem::where('product_id', $productId)
                 ->where('status', 'AVAILABLE')
                 ->orderBy('id', 'asc')
                 ->get();
-            
+
             $availableStock = $availableItems->count();
-            if ($availableStock <= 0) break; 
+            if ($availableStock <= 0) break;
 
             $canFulfill = min($availableStock, $targetQty);
-            
+
             if ($canFulfill > 0) {
                 if ($do->status === 'HOLD') {
                     $baseDoNumber = preg_replace('/-BO.*$/i', '', $do->do_number);
@@ -619,12 +858,12 @@ class StockInController extends Controller
                         ->pluck('id');
 
                     DB::table('inventory_items')->whereIn('id', $itemIds)->update([
-                        'status' => 'RESERVED', 
+                        'status' => 'RESERVED',
                         'reserved_for_do_id' => $do->id,
                         'updated_at' => now()
                     ]);
-                    
-                    \App\Models\AuditLog::record('updated', 'Delivery Orders', 
+
+                    \App\Models\AuditLog::record('updated', 'Delivery Orders',
                         "Data Fix: Mengunci stok untuk DO {$do->do_number} (Legacy/Active)", [], ['reserved_qty' => $canFulfill], $do->id);
                 }
 
